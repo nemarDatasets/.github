@@ -48,7 +48,7 @@ on:
 
 # One run at a time PER DATASET LIST, so two runs of the same dataset never overlap (they would
 # share its S3 staging, `<on id>/staging/`, and its repository), while different datasets import
-# in parallel (nemarOrg/nemar-cli ADR 0154: no pace cap). The group is the id list the run imports,
+# in parallel (nemarOrg/nemar-cli ADR 0158: no pace cap). The group is the id list the run imports,
 # read from the same two places parse-ids reads it: client_payload for the server's dispatches,
 # which send one id each, and inputs for a manual dispatch.
 #
