@@ -17,7 +17,7 @@
 # (or one shard) doesn't block the others; finalize's re-list verification gates
 # correctness per dataset.
 #
-# Trigger manually with a comma-separated list of OpenNeuro dataset IDs.
+# Trigger with `nemar admin import openneuro <ids>`, which sends one run per dataset ID.
 #
 # Pinned to an upstream snapshot tag (nemarOrg/nemar-cli#1909, ADR 0111 decision
 # 10): `openneuro_tag` names one for a single dataset, the auto-import sends the
@@ -46,9 +46,22 @@ on:
   repository_dispatch:
     types: [onboard-openneuro]
 
-# Prevent two simultaneous dispatches from clobbering each other's S3 staging.
+# One run at a time PER DATASET LIST, so two runs of the same dataset never overlap (they would
+# share its S3 staging, `<on id>/staging/`, and its repository), while different datasets import
+# in parallel (nemarOrg/nemar-cli ADR 0154: no pace cap). The group is the id list the run imports,
+# read from the same two places parse-ids reads it: client_payload for the server's dispatches,
+# which send one id each, and inputs for a manual dispatch.
+#
+# The group was once the ref, one for every run, and GitHub keeps one pending run per group: with
+# more than one dispatch waiting, each new one cancelled the pending one before it ever started.
+# Per list, a second dispatch of the same id still waits for the first, and a third replaces the
+# second while it waits, which only drops a duplicate.
+#
+# Every dispatch carries one id, so every run is in its own dataset's group: the server sends one id
+# per dispatch, and `nemar admin import openneuro` and `rework recover --apply` send one run per id.
+# A list typed into the Actions form by hand would be a group of its own; use the CLI instead.
 concurrency:
-  group: onboard-openneuro-${{ github.ref }}
+  group: onboard-openneuro-${{ github.event.client_payload.openneuro_ids || inputs.openneuro_ids }}
   cancel-in-progress: false
 
 env:
