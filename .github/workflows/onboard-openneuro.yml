@@ -434,11 +434,11 @@ jobs:
             -d "{\"dataset_id\":\"$on_id\",\"source\":\"openneuro\",\"source_id\":\"$DATASET_ID\",\"stage\":\"finalize\",\"status\":\"finalizing\",\"workflow_run_url\":\"$RUN_URL\"}" \
             || echo "::warning::import-state finalizing callback failed for $on_id (non-fatal; sweep covers it)"
       - name: Finalize import
-        # --trust-upstream: skip_ci_check fallback at publication time when the
-        # bounded poll observes CI deployed but no validation workflow_run
-        # registered within the window. Safe for OpenNeuro (BIDS-validated
-        # upstream). Does NOT bypass CI deploy failure or persistent poll errors.
-        # See nemarOrg/nemar-cli#431.
+        # --trust-upstream has no effect here: this job imports an `on` mirror,
+        # which skips NEMAR's BIDS validation, so finalize neither polls its
+        # run nor aborts on it (ADR 0179). It is kept for an import id that is
+        # not a mirror, where a poll timeout then requests publication instead
+        # of aborting (nemarOrg/nemar-cli#431). A CI deploy failure still aborts.
         env:
           DATASET_ID: ${{ matrix.dataset_id }}
           GH_TOKEN: ${{ secrets.NEMAR_GITHUB_PAT }}
