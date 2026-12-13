@@ -40,6 +40,11 @@ on:
         required: false
         type: string
         default: ""
+      normalize_max_gb:
+        description: "GiB the prepare phase may download for the scrub and annexing, 1 to 40; one dataset only; empty: the CLI's 5 GiB default"
+        required: false
+        type: string
+        default: ""
   # Automatic dispatch from api.nemar.org's auto-import tick (nemarOrg/nemar-cli
   # #775). client_payload.openneuro_ids carries the (already D1-deduped) id(s),
   # and client_payload.openneuro_tag, when present, the tag discovery found.
@@ -74,6 +79,8 @@ jobs:
       matrix: ${{ steps.parse.outputs.matrix }}
       shards: ${{ steps.parse.outputs.shards }}
       tag: ${{ steps.parse.outputs.tag }}
+      normalize_max_gb: ${{ steps.parse.outputs.normalize_max_gb }}
+      prepare_timeout: ${{ steps.parse.outputs.prepare_timeout }}
     steps:
       - name: Parse and validate dataset IDs
         id: parse
@@ -91,6 +98,7 @@ jobs:
           INPUT_IDS: ${{ github.event.client_payload.openneuro_ids || inputs.openneuro_ids }}
           # Read through env, never interpolated into the script, like the ids.
           INPUT_TAG: ${{ github.event.client_payload.openneuro_tag || inputs.openneuro_tag }}
+          INPUT_NORMALIZE_MAX_GB: ${{ inputs.normalize_max_gb }}
         run: |
           if [ -z "$INPUT_IDS" ]; then
             echo "::error::No openneuro_ids provided (inputs.openneuro_ids / client_payload.openneuro_ids empty)"
@@ -100,7 +108,7 @@ jobs:
           for id in $(echo "$INPUT_IDS" | tr ',' ' '); do
             id=$(echo "$id" | xargs)
             [ -z "$id" ] && continue
-            if ! echo "$id" | grep -qE '^ds[0-9]{6}$'; then
+            if [[ ! "$id" =~ ^ds[0-9]{6}$ ]]; then
               echo "::error::Invalid OpenNeuro ID: '$id'. Expected format: ds###### (e.g., ds007262)"
               exit 1
             fi
@@ -129,6 +137,21 @@ jobs:
           fi
           echo "tag=$INPUT_TAG" >> "$GITHUB_OUTPUT"
 
+          prepare_timeout=60
+          if [ -n "$INPUT_NORMALIZE_MAX_GB" ]; then
+            if [[ ! "$INPUT_NORMALIZE_MAX_GB" =~ ^[1-9][0-9]?$ ]] || (( INPUT_NORMALIZE_MAX_GB > 40 )); then
+              echo "::error::Invalid normalize_max_gb. Expected an integer from 1 to 40 GiB."
+              exit 1
+            fi
+            if [ ${#kept[@]} -ne 1 ]; then
+              echo "::error::normalize_max_gb applies to a single dataset; got ${#kept[@]} ids."
+              exit 1
+            fi
+            prepare_timeout=240
+          fi
+          echo "normalize_max_gb=$INPUT_NORMALIZE_MAX_GB" >> "$GITHUB_OUTPUT"
+          echo "prepare_timeout=$prepare_timeout" >> "$GITHUB_OUTPUT"
+
           JSON=$(printf '%s\n' "${kept[@]}" | jq -R . | jq -s -c .)
           echo "matrix={\"dataset_id\":$JSON}" >> "$GITHUB_OUTPUT"
 
@@ -142,11 +165,42 @@ jobs:
   prepare:
     needs: parse-ids
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: ${{ fromJSON(needs.parse-ids.outputs.prepare_timeout) }}
     strategy:
       matrix: ${{ fromJson(needs.parse-ids.outputs.matrix) }}
       fail-fast: false
     steps:
+      - name: Free runner disk
+        if: ${{ needs.parse-ids.outputs.normalize_max_gb != '' }}
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          docker image prune -af || true
+      - name: Check disk for the bound
+        id: prepare-disk
+        if: ${{ needs.parse-ids.outputs.normalize_max_gb != '' }}
+        env:
+          DATASET_ID: ${{ matrix.dataset_id }}
+          NORMALIZE_MAX_GB: ${{ needs.parse-ids.outputs.normalize_max_gb }}
+        run: |
+          free_bytes() {
+            df -B1 --output=avail "$1" | awk 'NR == 2 { print $1 }'
+          }
+          mount=/
+          if [ -d /mnt ] && (( $(free_bytes /mnt) > $(free_bytes /) )); then
+            mount=/mnt
+          fi
+          # The CLI creates its work directory under os.tmpdir() when no --dir is given.
+          dir=$(sudo mktemp -d "${mount%/}/nemar-prepare.XXXXXX")
+          sudo chown "$(id -u):$(id -g)" "$dir"
+          available=$(free_bytes "$dir")
+          required=$(( (2 * NORMALIZE_MAX_GB + 5) * 1024 ** 3 ))
+          if (( available < required )); then
+            message="Prepare with normalize_max_gb=$NORMALIZE_MAX_GB requires $required free bytes; $available free bytes are available on $mount."
+            echo "::error::$message"
+            echo "✖ $message" > "/tmp/prepare-${DATASET_ID}.log"
+            exit 1
+          fi
+          echo "tmpdir=$dir" >> "$GITHUB_OUTPUT"
       - name: Install git-annex
         run: sudo apt-get update && sudo apt-get install -y git-annex
       - name: Configure git
@@ -170,6 +224,8 @@ jobs:
         env:
           DATASET_ID: ${{ matrix.dataset_id }}
           OPENNEURO_TAG: ${{ needs.parse-ids.outputs.tag }}
+          NORMALIZE_MAX_GB: ${{ needs.parse-ids.outputs.normalize_max_gb }}
+          PREPARE_TMPDIR: ${{ steps.prepare-disk.outputs.tmpdir }}
           GH_TOKEN: ${{ secrets.NEMAR_GITHUB_PAT }}
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
@@ -206,7 +262,12 @@ jobs:
               echo "::warning::The installed nemar CLI has no --tag; importing $DATASET_ID without the requested upstream tag $OPENNEURO_TAG"
             fi
           fi
-          nemar admin import openneuro "$DATASET_ID" --phase prepare --trust-upstream "${tag_args[@]}" 2>&1 \
+          bound_args=()
+          if [ -n "$NORMALIZE_MAX_GB" ]; then
+            export TMPDIR="$PREPARE_TMPDIR"
+            bound_args=(--normalize-max-gb "$NORMALIZE_MAX_GB")
+          fi
+          nemar admin import openneuro "$DATASET_ID" --phase prepare --trust-upstream "${tag_args[@]}" "${bound_args[@]}" 2>&1 \
             | tee "/tmp/prepare-${DATASET_ID}.log"
       # Report the REAL reason prepare failed (nemarOrg/nemar-cli#1309, ADR 0051).
       #
