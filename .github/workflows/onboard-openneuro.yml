@@ -289,7 +289,7 @@ jobs:
             class="${line#✖ prepare-failure: }"
             case "$class" in
               git-annex-failed|git-annex-push-failed|git-branch-rename-failed|git-clone-failed|git-push-failed|git-remote-failed|git-auth-invalid|git-branch-protection|git-divergence|github-rate-limit) msg="$class" ;;
-              annex-sources-missing|annex-uuid-unavailable|dataset-create-failed|metadata-normalize-failed|metadata-seed-failed|metadata-stage-failed|metadata-commit-failed|reimport-base-failed|unannexed-data-scan-failed|prepare-failed|prepare-timeout|prepare-cli-help-unavailable|prepare-disk-insufficient) msg="$class" ;;
+              annex-sources-missing|annex-uuid-unavailable|dataset-create-failed|metadata-normalize-failed|metadata-seed-failed|metadata-stage-failed|metadata-commit-failed|reimport-base-failed|release-state-unavailable|unannexed-data-scan-failed|prepare-failed|prepare-timeout|prepare-cli-help-unavailable|prepare-disk-insufficient) msg="$class" ;;
               '[openneuro-upstream-inaccessible]'|'[openneuro-mirror-lag]'|'[openneuro-upstream-moved]'|'[nemar-annex-uuid-conflict]') msg="$class" ;;
               '[nemar-identifier-scrub] refused: '*)
                 reason="${class#\[nemar-identifier-scrub\] refused: }"
