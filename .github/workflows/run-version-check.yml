@@ -12,8 +12,9 @@ name: Run Version Check
 # dataset repo, and complete it with the outcome.
 #
 # Triggered by:
-#   - repository_dispatch[run-version-check] with client_payload
-#     {dataset_id, ref, head_sha, pr_number}
+#   - repository_dispatch[run-version-check] from the Worker's App webhook
+#     when CENTRAL_CHECK_DISPATCH is enabled, and from dataset shims until
+#     removed. Both send {dataset_id, ref, head_sha, pr_number}.
 #   - workflow_dispatch (manual recovery)
 #
 # The check name MUST stay `version-check` to satisfy the ruleset.
@@ -40,6 +41,10 @@ on:
         required: false
         type: string
         default: ""
+
+concurrency:
+  group: run-version-check-${{ github.event.client_payload.dataset_id || inputs.dataset_id }}-${{ github.event.client_payload.head_sha || inputs.head_sha }}
+  cancel-in-progress: false
 
 jobs:
   version-check:

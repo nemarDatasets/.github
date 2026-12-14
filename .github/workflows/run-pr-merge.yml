@@ -33,6 +33,10 @@ on:
         type: string
         default: ""
 
+concurrency:
+  group: run-pr-merge-${{ github.event.client_payload.dataset_id || inputs.dataset_id }}-${{ github.event.client_payload.pr_number || inputs.pr_number }}
+  cancel-in-progress: false
+
 jobs:
   create-release:
     name: Create Release

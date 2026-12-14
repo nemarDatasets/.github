@@ -1,0 +1,32 @@
+name: Test central dataset dispatch concurrency
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/run-bids-validation.yml"
+      - ".github/workflows/run-version-check.yml"
+      - ".github/workflows/run-pr-merge.yml"
+      - ".github/workflows/test-run-pr-merge.yml"
+      - "scripts/test_run_pr_merge.py"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-run-pr-merge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  python-unit-test:
+    name: Python unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install PyYAML
+        run: python -m pip install --quiet pyyaml
+      - name: Run scripts tests
+        run: python scripts/test_run_pr_merge.py
