@@ -26,6 +26,7 @@ TITLES = {
 RETRY = "This is not a BIDS result; NEMAR runs the validation again."
 NO_VERDICT = f"The run ended before the validator gave a verdict. {RETRY}"
 NO_REPORT = "The BIDS validator did not produce a report"
+NO_REPORT_SUMMARY = f"{NO_REPORT}."
 NO_REPORT_DETAIL = (
     f"{NO_REPORT} with a list of issues, so there is no verdict. "
     "See the linked central run logs for details."
@@ -143,7 +144,8 @@ def main():
         except subprocess.CalledProcessError as error:
             record(label, [f"shell exited {error.returncode}: {error.stderr.strip()}"])
             continue
-        errors = failures(body, result, "cancelled", summary=f"{NO_REPORT} {RETRY}", details=True)
+        errors = failures(body, result, "cancelled", summary=f"{NO_REPORT_SUMMARY} {RETRY}",
+                          details=True)
         if body["output"].get("text", "").strip() != NO_REPORT_DETAIL:
             errors.append("missing report detail differs")
         record(label, errors)

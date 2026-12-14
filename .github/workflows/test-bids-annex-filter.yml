@@ -1,10 +1,10 @@
 name: Test BIDS annex filter
 
-# Runs scripts/test_bids_annex_filter.py: the real "Collect git-annex pointer
-# files" and "Check validation result" steps of run-bids-validation.yml against
-# validator output from real datasets and a real temporary git repo (no mocks),
-# scripts/test_bids_check_conclusion.py, which checks the final PATCH payloads,
-# and actionlint on the two workflows.
+# Runs actionlint on both workflows and uses scripts/test_bids_annex_filter.py
+# to exercise the real "Collect git-annex pointer files" and "Check validation
+# result" steps with actual validator output and a temporary git repo.
+# It also runs scripts/test_bids_check_conclusion.py, which checks the final
+# PATCH payloads.
 
 on:
   push:
@@ -25,7 +25,7 @@ permissions:
 
 jobs:
   fixture-test:
-    name: Annex filter fixtures
+    name: BIDS validation workflow tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

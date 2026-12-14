@@ -8,8 +8,9 @@ name: Run BIDS Validation
 # CENTRAL_CHECK_DISPATCH is enabled. Dataset shims also dispatch here
 # until removed. The workflow posts the validator result as a check run
 # on the dataset commit via the GitHub Checks API.
-# A run that ends without the validator's verdict posts `cancelled` ("could not complete"),
-# never `failure` (ADR "Dataset repositories run no Actions jobs; the App webhook dispatches every check").
+# A run that ends without the validator's verdict posts `cancelled`
+# ("could not complete"), never `failure` (ADR "Dataset repositories run
+# no Actions jobs; the App webhook dispatches every check").
 
 on:
   repository_dispatch:
@@ -226,7 +227,7 @@ jobs:
           : > /tmp/error-details.md
           if [ ! -f .nemar/validation.json ] || ! jq -e '(.issues.issues | type) == "array"' .nemar/validation.json > /dev/null 2>&1; then
             echo "outcome=incomplete" >> "$GITHUB_OUTPUT"
-            echo "summary=The BIDS validator did not produce a report" >> "$GITHUB_OUTPUT"
+            echo "summary=The BIDS validator did not produce a report." >> "$GITHUB_OUTPUT"
             printf '%s\n' "The BIDS validator did not produce a report with a list of issues, so there is no verdict. See the linked central run logs for details." > /tmp/error-details.md
             echo "::error::The BIDS validator did not produce a report"
             exit 0
