@@ -2,20 +2,12 @@ name: Run BIDS Validation
 
 # Central BIDS validation workflow for NEMAR datasets.
 #
-# Phase 4 of nemarOrg/nemar-cli#601 (sub-issue #610). Sibling to
-# run-enrichment.yml, run-version-doi.yml, and run-generate-archive.yml.
-#
-# Unlike Phases 1-3, the PR-triggered workflows can't be relocated
-# directly because GitHub's pull_request events fire only in the repo
-# where the PR lives. The dataset repos each carry a thin shim that
-# fires `repository_dispatch[run-bids-validation]` here; this workflow
-# does the real work and posts the result back as a check-run on the
-# dataset repo's PR via the GitHub Checks API.
-#
-# Operator-facing UX: the PR sees the shim's quick green check (just
-# the dispatch call) plus a separate `Run BIDS Validation` check-run
-# whose conclusion mirrors the validator output. The two-check pattern
-# matches how composite GitHub Apps typically report results.
+# See ADR "Dataset automation runs from central shared workflows" and
+# ADR "Dataset repositories run no Actions jobs; the App webhook dispatches every check".
+# The Worker sends repository_dispatch from the App webhook when
+# CENTRAL_CHECK_DISPATCH is enabled. Dataset shims also dispatch here
+# until removed. The workflow posts the validator result as a check run
+# on the dataset commit via the GitHub Checks API.
 
 on:
   repository_dispatch:
@@ -44,6 +36,10 @@ on:
         description: "BIDS validator version (must match nemar-cli's validator-version.json pin). REQUIRED for manual dispatch — the per-repo shim sets it automatically for repository_dispatch."
         required: true
         type: string
+
+concurrency:
+  group: run-bids-validation-${{ github.event.client_payload.dataset_id || inputs.dataset_id }}-${{ github.event.client_payload.head_sha || inputs.head_sha }}
+  cancel-in-progress: false
 
 jobs:
   validate:

@@ -5,12 +5,14 @@ name: Run PR Merge
 # Phase 4 of nemarOrg/nemar-cli#601 (sub-issue #610). Sibling to
 # run-bids-validation.yml.
 #
-# `pull_request_target` events fire only on the dataset repo where the
-# PR lives, so the dataset repos each carry a thin shim that fires
-# `repository_dispatch[run-pr-merge]` here. The shim's `cleanup-staging`
-# job stays inline on the dataset repo because it's AWS-only with no
-# GitHub coupling (and centralizing the AWS calls would just add a
-# network hop without consolidating logic).
+# Triggered by:
+#   - repository_dispatch[run-pr-merge] from the Worker's App webhook
+#     when CENTRAL_CHECK_DISPATCH is enabled, and from dataset shims until
+#     removed. Both send {dataset_id, pr_number}.
+#   - workflow_dispatch (manual recovery)
+#
+# The staging cleanup job ends with the shims because there are no writers
+# to the old per-PR staging prefixes.
 #
 # This workflow does the release-cutting half: reads Version from
 # dataset_description.json on main, creates the v$VERSION tag and the
@@ -32,6 +34,10 @@ on:
         required: false
         type: string
         default: ""
+
+concurrency:
+  group: run-pr-merge-${{ github.event.client_payload.dataset_id || inputs.dataset_id }}-${{ github.event.client_payload.pr_number || inputs.pr_number }}
+  cancel-in-progress: false
 
 jobs:
   create-release:
