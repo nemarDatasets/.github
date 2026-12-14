@@ -307,7 +307,7 @@ jobs:
             '{dataset_id:$id, source:"openneuro", source_id:$src, stage:"prepare", status:"failed", error_message:$msg, workflow_run_url:$url}')"
 
           echo "reporting prepare failure for $on_id: $msg"
-          curl -fs -o /dev/null -X POST "https://api.nemar.org/webhooks/import-state" \
+          curl -fsS -o /dev/null -X POST "https://api.nemar.org/webhooks/import-state" \
             -H "X-Webhook-Token: $NEMAR_WEBHOOK_TOKEN" -H "Content-Type: application/json" \
             -d "$payload" \
             || echo "::warning::prepare-failure callback failed for $on_id (non-fatal; report job backstops)"
@@ -324,7 +324,7 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           on_id="on${DATASET_ID#ds}"
-          curl -fs -o /dev/null -X POST "https://api.nemar.org/webhooks/import-state" \
+          curl -fsS -o /dev/null -X POST "https://api.nemar.org/webhooks/import-state" \
             -H "X-Webhook-Token: $NEMAR_WEBHOOK_TOKEN" -H "Content-Type: application/json" \
             -d "{\"dataset_id\":\"$on_id\",\"source\":\"openneuro\",\"source_id\":\"$DATASET_ID\",\"stage\":\"copy\",\"status\":\"copying\",\"shards_total\":${SHARDS:-8},\"workflow_run_url\":\"$RUN_URL\"}" \
             || echo "::warning::import-state copying callback failed for $on_id (non-fatal; sweep covers it)"
