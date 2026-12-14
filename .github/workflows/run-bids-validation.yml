@@ -2,7 +2,8 @@ name: Run BIDS Validation
 
 # Central BIDS validation workflow for NEMAR datasets.
 #
-# See ADR "Dataset automation runs from central shared workflows".
+# See ADR "Dataset automation runs from central shared workflows" and
+# ADR "Dataset repositories run no Actions jobs; the App webhook dispatches every check".
 # The Worker sends repository_dispatch from the App webhook when
 # CENTRAL_CHECK_DISPATCH is enabled. Dataset shims also dispatch here
 # until removed. The workflow posts the validator result as a check run
