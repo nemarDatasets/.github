@@ -11,7 +11,8 @@ name: Run BIDS Validation
 # A run that ends without the validator's verdict posts `cancelled`
 # ("could not complete"), never `failure` (ADR "Dataset repositories run
 # no Actions jobs; the App webhook dispatches every check").
-# An App installation token expires after one hour, so Finalize uses a token minted after the validator.
+# An App installation token expires after one hour, so Finalize uses a
+# token minted after the validator.
 
 on:
   repository_dispatch:
@@ -362,6 +363,8 @@ jobs:
 
       # An installation token expires after one hour and the validator may run
       # for up to 120 minutes, so Finalize uses a token minted here.
+      # The first token expires after an hour, so there is no fallback.
+      # A failed mint leaves the check in_progress for the redispatch sweep.
       - name: Mint a fresh App token to finalize the check-run
         id: finalize-token
         if: always() && steps.check.outputs.check_id != ''
