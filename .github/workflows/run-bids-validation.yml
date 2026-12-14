@@ -11,6 +11,7 @@ name: Run BIDS Validation
 # A run that ends without the validator's verdict posts `cancelled`
 # ("could not complete"), never `failure` (ADR "Dataset repositories run
 # no Actions jobs; the App webhook dispatches every check").
+# An App installation token expires after one hour, so Finalize uses a token minted after the validator.
 
 on:
   repository_dispatch:
@@ -359,6 +360,18 @@ jobs:
           echo "summary=BIDS validation passed: $WARNINGS warning(s) ($STATS)." >> "$GITHUB_OUTPUT"
           echo "BIDS validation passed ($WARNINGS warning(s); $STATS)"
 
+      # An installation token expires after one hour and the validator may run
+      # for up to 120 minutes, so Finalize uses a token minted here.
+      - name: Mint a fresh App token to finalize the check-run
+        id: finalize-token
+        if: always() && steps.check.outputs.check_id != ''
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.NEMAR_APP_ID }}
+          private-key: ${{ secrets.NEMAR_APP_PRIVATE_KEY }}
+          owner: nemarDatasets
+          repositories: ${{ env.DATASET_ID }}
+
       - name: Decide the check conclusion
         id: conclusion
         if: always() && steps.check.outputs.check_id != ''
@@ -387,7 +400,7 @@ jobs:
       - name: Finalize check-run on the dataset repo
         if: always() && steps.check.outputs.check_id != ''
         env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_TOKEN: ${{ steps.finalize-token.outputs.token }}
           CHECK_ID: ${{ steps.check.outputs.check_id }}
           CONCLUSION: ${{ steps.conclusion.outputs.conclusion }}
           TITLE: ${{ steps.conclusion.outputs.title }}
