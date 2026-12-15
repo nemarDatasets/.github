@@ -183,8 +183,8 @@ jobs:
           # workflow_dispatch can override via the validator_version input.
           echo "Running BIDS validator @${VALIDATOR_VERSION}"
           # The arguments after `--json --ignoreWarnings` are nemar-cli's validator-version.json
-          # `args`, the one declaration its CLI reads (nemarOrg/nemar-cli#3100). nemar-cli's tests
-          # fail when this line and that declaration differ: change them together.
+          # `args`, the one declaration its CLI reads (nemarOrg/nemar-cli#3100). nemar-cli's drift
+          # test (nightly) catches a difference between this line and that declaration.
           deno run -A "jsr:@bids/validator@${VALIDATOR_VERSION}" . --json --ignoreWarnings --max-rows -1 > .nemar/validation.json || true
           cat .nemar/validation.json
 
