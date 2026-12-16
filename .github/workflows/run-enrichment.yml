@@ -232,7 +232,9 @@ jobs:
             exit 0
           fi
 
-          git commit -m "$COMMIT_MESSAGE [skip ci]"
+          # Dataset repositories run no Actions jobs; the App webhook dispatches every check.
+          # The Worker triggers enrichment on its inputs and filters these output paths.
+          git commit -m "$COMMIT_MESSAGE"
 
           # Concurrent enrichment runs (e.g. cutover window where the old
           # per-repo workflow and this central one both fire on the same
