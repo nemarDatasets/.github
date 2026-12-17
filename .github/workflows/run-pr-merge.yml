@@ -19,6 +19,8 @@ name: Run PR Merge
 # matching GitHub release on the dataset repo. The tag push then fires
 # the existing tag-push handler (Phase 2) which dispatches the
 # version-doi mint.
+# Before tagging, the workflow asks the Worker whether the dataset has been published.
+# A dataset that has never been published gets no tag or release because its publication makes the first tag (nemarOrg/nemar-cli#3151).
 
 on:
   repository_dispatch:
@@ -40,7 +42,69 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  release-gate:
+    name: Decide whether this merge tags
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    env:
+      DATASET_ID: ${{ github.event.client_payload.dataset_id || inputs.dataset_id }}
+    outputs:
+      tag: ${{ steps.gate.outputs.tag }}
+    steps:
+      - name: Ask NEMAR whether the dataset has been published
+        id: gate
+        env:
+          NEMAR_WEBHOOK_TOKEN: ${{ secrets.NEMAR_WEBHOOK_TOKEN }}
+        run: |
+          set -euo pipefail
+          case "$DATASET_ID" in
+            nm[0-9][0-9][0-9][0-9][0-9][0-9]|on[0-9][0-9][0-9][0-9][0-9][0-9]|xx[0-9][0-9][0-9][0-9][0-9][0-9]) ;;
+            *)
+              echo "::error::Invalid dataset_id shape: $DATASET_ID (expected nm/on/xx + 6 digits)"
+              exit 1
+              ;;
+          esac
+          if [ -z "${NEMAR_WEBHOOK_TOKEN:-}" ]; then
+            echo "::error::NEMAR_WEBHOOK_TOKEN is not configured, so whether $DATASET_ID has been published is unknown; no tag is made"
+            exit 1
+          fi
+          BODY_FILE="$(mktemp)"
+          trap 'rm -f "$BODY_FILE"' EXIT
+          HTTP_CODE=0
+          for attempt in 1 2 3; do
+            HTTP_CODE=$(curl -sS -o "$BODY_FILE" -w "%{http_code}" \
+              --connect-timeout 10 --max-time 30 \
+              -G "https://api.nemar.org/webhooks/release-on-merge" \
+              --data-urlencode "dataset_id=$DATASET_ID" \
+              -H "X-Webhook-Token: $NEMAR_WEBHOOK_TOKEN") || HTTP_CODE=0
+            echo "release-on-merge attempt $attempt: HTTP $HTTP_CODE"
+            if [ "$HTTP_CODE" -ne 0 ] && [ "$HTTP_CODE" -lt 500 ]; then
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              sleep 10
+            fi
+          done
+          if [ "$HTTP_CODE" != "200" ]; then
+            echo "::error::NEMAR did not say whether $DATASET_ID has been published (HTTP $HTTP_CODE); no tag is made. Re-run this workflow once api.nemar.org answers."
+            exit 1
+          fi
+          TAG=$(jq -r --arg id "$DATASET_ID" 'if .dataset_id == $id and (.tag_on_merge | type) == "boolean" then (.tag_on_merge | tostring) else "invalid" end' "$BODY_FILE" 2>/dev/null || echo invalid)
+          if [ "$TAG" != "true" ] && [ "$TAG" != "false" ]; then
+            echo "::error::NEMAR's answer for $DATASET_ID is not a verdict; no tag is made"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          if [ "$TAG" = "false" ]; then
+            echo "::notice::$DATASET_ID has never been published: this merge makes no tag and no release. Its publication tags the version it publishes."
+          else
+            echo "$DATASET_ID has been published: this merge tags its version."
+          fi
+
   create-release:
+    needs: release-gate
+    if: needs.release-gate.outputs.tag == 'true'
     name: Create Release
     runs-on: ubuntu-latest
     timeout-minutes: 10
