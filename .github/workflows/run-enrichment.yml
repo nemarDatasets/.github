@@ -233,7 +233,9 @@ jobs:
           fi
 
           # Dataset repositories run no Actions jobs; the App webhook dispatches every check.
-          # The Worker triggers enrichment on its inputs and filters these output paths.
+          # The Worker's push webhook filters these output paths from central dispatch.
+          # A leftover per-repo llm-enrichment.yml can still run on the metadata push
+          # until the owner removes it from the dataset fleet.
           git commit -m "$COMMIT_MESSAGE"
 
           # Concurrent enrichment runs (e.g. cutover window where the old
