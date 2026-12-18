@@ -111,7 +111,8 @@ def setup_repo(repo: Path) -> None:
     (repo / "sub-01" / "eeg" / "sub-01_task-rest_eeg.json").write_text(
         json.dumps({"SamplingFrequency": 256, "RecordingDuration": 10}, indent=2)
     )
-    (repo / "sub-01" / "eeg" / "sub-01_task-rest_channels.tsv").write_text(
+    channels = repo / "sub-01" / "eeg" / "sub-01_task-rest_channels.tsv"
+    channels.write_text(
         "name\ttype\tunits\tstatus\n"
         "Fz\tEEG\tuV\tgood\n"
         "Cz\tEEG\tuV\tgood\n"
@@ -134,6 +135,10 @@ def setup_repo(repo: Path) -> None:
     git(repo, "add", "-A")
     git(repo, "commit", "-q", "-m", "Initial dataset")
     git(repo, "tag", "-a", "v1.2.0", "-m", "Dataset release")
+
+    # HEAD differs from the release in both commit and metadata.
+    channels.write_text("name\ttype\nChangedAtHead\tEEG\n")
+    git(repo, "commit", "-qam", "Change channels after release")
 
 
 def run_emit(repo: Path, out: Path, *, version: str = "1.2.0") -> subprocess.CompletedProcess:
@@ -275,7 +280,7 @@ class EmitRecordsRealGitTests(unittest.TestCase):
             rec["signal_summary"]["channel_type_counts"], {"EEG": 2, "EOG": 1}
         )
 
-    def test_annex_record_channel_names_in_file_order(self):
+    def test_annex_record_channel_names_from_tagged_tree_in_file_order(self):
         rec = self.by_path[ANNEX_REL_PATH]
         self.assertEqual(rec["signal_summary"]["channel_names"], ["Fz", "Cz", "Pz"])
 
@@ -290,10 +295,13 @@ class EmitRecordsRealGitTests(unittest.TestCase):
                 self.assertEqual(rec["provenance"]["version"], "1.2.0")
 
     def test_source_commit_is_peeled_from_annotated_tag(self):
-        commit = git(self.repo, "rev-parse", "v1.2.0^{commit}").strip()
-        self.assertNotEqual(commit, git(self.repo, "rev-parse", "v1.2.0").strip())
+        commit = git(self.clone, "rev-parse", "v1.2.0^{commit}").strip()
+        self.assertNotEqual(commit, git(self.clone, "rev-parse", "v1.2.0").strip())
+        head = git(self.clone, "rev-parse", "HEAD").strip()
         for rec in self.records + self.tagged_records:
-            self.assertEqual(rec["provenance"]["source_commit"], commit)
+            source_commit = rec["provenance"]["source_commit"]
+            self.assertEqual(source_commit, commit)
+            self.assertNotEqual(source_commit, head)
 
     def test_annex_record_provenance_digested_at(self):
         rec = self.by_path[ANNEX_REL_PATH]
@@ -414,6 +422,17 @@ class ParseChannelsTsvUnitTests(unittest.TestCase):
         self.assertEqual(nchans, 2)
         self.assertIsNone(counts)
         self.assertEqual(names, ["A", "B"])
+
+    def test_bom_prefixed_header(self):
+        self.assertEqual(self.parse("\ufeffname\ttype\nFz\tEEG\n"), (1, {"EEG": 1}, ["Fz"]))
+
+    def test_channel_names_are_trimmed(self):
+        self.assertEqual(self.parse("name\ttype\n  Fz  \tEEG\n"), (1, {"EEG": 1}, ["Fz"]))
+
+    def test_unusable_name_yields_null_instead_of_partial_names(self):
+        for row in ("EEG\t   ", "EEG", "EEG\tn/a"):
+            with self.subTest(row=row):
+                self.assertEqual(self.parse(f"type\tname\nEEG\tFz\n{row}\n"), (2, {"EEG": 2}, None))
 
     def test_no_name_column_yields_null_names(self):
         nchans, counts, names = self.parse("type\nEEG\n")

@@ -96,11 +96,13 @@ class MissingRecordsTests(unittest.TestCase):
     def setUp(self):
         self.m = _import()
         self.probes = []
-        statuses = {
-            "/nm000132/1.1.1/records.json": 200,
-            "/on007052/1.0.0/records.json": 404,
-            "/on007053/2.0.0/records.json": 503,
+        self.statuses = {
+            "/nm000103/v3.0.0/records.json": 200,
+            "/nm000132/v1.1.1/records.json": 200,
+            "/on007052/v1.0.0/records.json": 404,
+            "/on007053/v2.0.0/records.json": 503,
         }
+        statuses = self.statuses
         probes = self.probes
 
         class Handler(BaseHTTPRequestHandler):
@@ -110,6 +112,7 @@ class MissingRecordsTests(unittest.TestCase):
                     return
                 rows = [
                     *ROWS,
+                    {"dataset_id": "nm000103", "latest_version": "v3.0.0", "visibility": "public"},
                     {"dataset_id": "on007053", "latest_version": "2.0.0", "visibility": "public"},
                 ]
                 body = json.dumps({"datasets": rows, "total_count": len(rows)}).encode()
@@ -121,7 +124,7 @@ class MissingRecordsTests(unittest.TestCase):
 
             def do_HEAD(self):
                 probes.append((self.path, self.headers.get("User-Agent")))
-                self.send_response(statuses.get(self.path, 400))
+                self.send_response(statuses.get(self.path, 404))
                 self.end_headers()
 
             def log_message(self, *_args):
@@ -135,32 +138,33 @@ class MissingRecordsTests(unittest.TestCase):
         self.addCleanup(self.server.shutdown)
         self.base = f"http://127.0.0.1:{self.server.server_port}"
 
-    def run_missing(self, *args, dispatch_workflow):
+    def run_backfill(self, *args, dispatch_workflow, expected_code=0):
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
             result = self.m.main(
-                ["--api-base", self.base, "--missing", "--sleep", "0", *args],
+                ["--api-base", self.base, "--sleep", "0", *args],
                 data_base=self.base,
                 dispatch_workflow=dispatch_workflow,
             )
-        self.assertEqual(result, 0, err.getvalue())
+        self.assertEqual(result, expected_code, err.getvalue())
         return out.getvalue(), err.getvalue()
 
-    def test_missing_dry_run_classifies_head_responses_and_never_dispatches(self):
-        def unexpected_dispatch(*_args):
-            self.fail("dry run reached the workflow dispatch seam")
+    def unexpected_dispatch(self, *_args):
+        self.fail("backfill reached the workflow dispatch seam")
 
-        out, err = self.run_missing(dispatch_workflow=unexpected_dispatch)
-        self.assertIn("present=1 missing=1 unknown=1", out)
+    def test_missing_dry_run_classifies_head_responses_and_never_dispatches(self):
+        out, err = self.run_backfill("--missing", dispatch_workflow=self.unexpected_dispatch)
+        self.assertIn("present=2 missing=1 unknown=1", out)
         self.assertIn("would dispatch: on007052  version=1.0.0", out)
         self.assertNotIn("would dispatch: on007053", out)
         self.assertIn("status unknown for on007053@2.0.0: 503", err)
         self.assertEqual(
             self.probes,
             [
-                ("/nm000132/1.1.1/records.json", "nemar-records-backfill"),
-                ("/on007052/1.0.0/records.json", "nemar-records-backfill"),
-                ("/on007053/2.0.0/records.json", "nemar-records-backfill"),
+                ("/nm000103/v3.0.0/records.json", "nemar-records-backfill"),
+                ("/nm000132/v1.1.1/records.json", "nemar-records-backfill"),
+                ("/on007052/v1.0.0/records.json", "nemar-records-backfill"),
+                ("/on007053/v2.0.0/records.json", "nemar-records-backfill"),
             ],
         )
 
@@ -170,7 +174,52 @@ class MissingRecordsTests(unittest.TestCase):
         def capture_dispatch(repo, dataset, version):
             dispatched.append((repo, dataset, version))
 
-        self.run_missing("--apply", dispatch_workflow=capture_dispatch)
+        self.run_backfill("--missing", "--apply", dispatch_workflow=capture_dispatch)
+        self.assertEqual(self.probes[0], ("/nm000103/v3.0.0/records.json", "nemar-records-backfill"))
+        self.assertEqual(dispatched, [(self.m.DEFAULT_REPO, "on007052", "1.0.0")])
+
+    def test_missing_apply_aborts_when_control_status_is_unknown(self):
+        self.statuses["/nm000103/v3.0.0/records.json"] = 503
+        _, err = self.run_backfill(
+            "--missing", "--apply", dispatch_workflow=self.unexpected_dispatch, expected_code=1
+        )
+        self.assertIn("control dataset nm000103@3.0.0 records.json returned 503", err)
+        self.assertEqual(self.probes, [("/nm000103/v3.0.0/records.json", "nemar-records-backfill")])
+
+    def test_all_apply_probes_only_control_before_dispatching_all(self):
+        dispatched = []
+        self.run_backfill("--all", "--apply", dispatch_workflow=lambda *args: dispatched.append(args))
+        self.assertEqual(self.probes, [("/nm000103/v3.0.0/records.json", "nemar-records-backfill")])
+        self.assertEqual(
+            [(dataset, version) for _, dataset, version in dispatched],
+            [("nm000103", "3.0.0"), ("nm000132", "1.1.1"), ("on007052", "1.0.0"), ("on007053", "2.0.0")],
+        )
+
+    def test_all_apply_aborts_when_override_control_is_missing(self):
+        _, err = self.run_backfill(
+            "--all", "--apply", "--control-dataset", "on007052",
+            dispatch_workflow=self.unexpected_dispatch, expected_code=1,
+        )
+        self.assertIn("control dataset on007052@1.0.0 records.json returned 404", err)
+        self.assertEqual(self.probes, [("/on007052/v1.0.0/records.json", "nemar-records-backfill")])
+
+    def test_missing_apply_aborts_when_all_selected_snapshots_are_missing(self):
+        self.statuses["/nm000132/v1.1.1/records.json"] = 404
+        self.statuses["/on007053/v2.0.0/records.json"] = 404
+        out, err = self.run_backfill(
+            "--missing", "--apply", "--exclude", "nm000103",
+            dispatch_workflow=self.unexpected_dispatch, expected_code=1,
+        )
+        self.assertIn("present=0 missing=3 unknown=0", out)
+        self.assertIn("all 3 probed records.json snapshots are missing", err)
+
+    def test_missing_apply_allows_one_missing_snapshot(self):
+        dispatched = []
+        self.run_backfill(
+            "--missing", "--apply", "--exclude", "nm000103",
+            "--exclude", "nm000132", "--exclude", "on007053",
+            dispatch_workflow=lambda *args: dispatched.append(args),
+        )
         self.assertEqual(dispatched, [(self.m.DEFAULT_REPO, "on007052", "1.0.0")])
 
 

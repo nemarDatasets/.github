@@ -5,12 +5,13 @@ One-time, idempotent backfill that fires the central `generate-records.yml`
 workflow (via `workflow_dispatch`) for each public `nm`/`on` dataset, so every
 dataset gets a records.json snapshot at
 `s3://nemar/<id>/version/v<X.Y.Z>-records.json`, served at
-`data.nemar.org/<id>/<version>/records.json`. Dataset enumeration mirrors
+`data.nemar.org/<id>/v<version>/records.json`. Dataset enumeration mirrors
 `nemar-cli:scripts/zarr/patch_power_line_frequency.py` (paginated GET /datasets).
 
-DRY-RUN by default; pass `--apply` to actually dispatch. Idempotent: the
-records.json emit is a pure function of the immutable tag, so re-dispatching
-overwrites the same S3 key deterministically -- safe to re-run.
+The default is a dry run. Pass `--apply` to dispatch. Apply requires a 200
+from the latest records.json of the control dataset (default: nm000103).
+Each dispatch derives records.json from the immutable tag and overwrites the
+same S3 key, so rerunning a dispatch is safe.
 
 Prerequisites:
   * The records.json data-plane route is live on prod (uploaded snapshots are
@@ -45,6 +46,7 @@ DATASET_ID_RE = re.compile(r"^(nm|on)\d+$")
 WORKFLOW = "generate-records.yml"
 DEFAULT_REPO = "nemarDatasets/.github"
 DEFAULT_DATA_BASE = "https://data.nemar.org"
+DEFAULT_CONTROL_DATASET = "nm000103"
 USER_AGENT = "nemar-records-backfill"
 
 
@@ -129,27 +131,36 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def probe_records_status(
+    opener: urllib.request.OpenerDirector, data_base: str, dataset: str, version: str
+) -> int | str:
+    base = data_base.rstrip("/")
+    url = f"{base}/{dataset}/v{urllib.parse.quote(version, safe='')}/records.json"
+    req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": USER_AGENT})
+    try:
+        with opener.open(req, timeout=60) as response:
+            return response.status
+    except urllib.error.HTTPError as e:
+        e.close()
+        return e.code
+    except OSError as e:
+        return str(e)
+
+
 def select_missing_records(
-    plan: list[tuple[str, str]], *, data_base: str, delay: float
+    plan: list[tuple[str, str]],
+    *,
+    opener: urllib.request.OpenerDirector,
+    data_base: str,
+    delay: float,
 ) -> list[tuple[str, str]]:
     """Probe each latest snapshot and return only confirmed 404s."""
-    opener = urllib.request.build_opener(_NoRedirect())
     missing: list[tuple[str, str]] = []
     present = unknown = 0
-    base = data_base.rstrip("/")
     for index, (ds, version) in enumerate(plan):
         if index:
             time.sleep(delay)
-        url = f"{base}/{ds}/{urllib.parse.quote(version, safe='')}/records.json"
-        req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": USER_AGENT})
-        try:
-            with opener.open(req, timeout=60) as response:
-                status = response.status
-        except urllib.error.HTTPError as e:
-            status = e.code
-            e.close()
-        except OSError as e:
-            status = str(e)
+        status = probe_records_status(opener, data_base, ds, version)
 
         if status == 404:
             missing.append((ds, version))
@@ -203,6 +214,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="dataset id to skip (repeatable; default: nm099999 test dataset)",
     )
     ap.add_argument("--sleep", type=float, default=0.5, help="seconds between dispatches or HEAD requests (default: 0.5)")
+    ap.add_argument(
+        "--control-dataset",
+        default=DEFAULT_CONTROL_DATASET,
+        help="public dataset whose latest records.json must return HTTP 200 before apply (default: %(default)s)",
+    )
     ap.add_argument("--apply", action="store_true", help="actually dispatch (default: dry-run)")
     args = ap.parse_args(argv)
     if not (args.all or args.dataset or args.missing):
@@ -236,6 +252,25 @@ def main(
                 continue
             selected.append((ds, str(r.get("latest_version") or "").lstrip("v")))
 
+    opener = urllib.request.build_opener(_NoRedirect())
+    if args.apply:
+        control = args.control_dataset
+        control_version = dict(select_datasets(rows, exclude=set())).get(control)
+        if control_version is None:
+            print(
+                f"Aborting --apply: control dataset {control} has no public latest version.",
+                file=sys.stderr,
+            )
+            return 1
+        status = probe_records_status(opener, data_base, control, control_version)
+        if status != 200:
+            print(
+                f"Aborting --apply: control dataset {control}@{control_version} records.json "
+                f"returned {status}. Expected HTTP 200.",
+                file=sys.stderr,
+            )
+            return 1
+
     plan = build_plan(
         selected,
         all_versions=args.all_versions,
@@ -243,7 +278,16 @@ def main(
     )
 
     if args.missing:
-        plan = select_missing_records(plan, data_base=data_base, delay=args.sleep)
+        if args.apply and plan:
+            time.sleep(args.sleep)  # Pace the first HEAD after the control probe.
+        probe_count = len(plan)
+        plan = select_missing_records(plan, opener=opener, data_base=data_base, delay=args.sleep)
+        if args.apply and len(plan) == probe_count and probe_count > 1:
+            print(
+                f"Aborting --apply: all {probe_count} probed records.json snapshots are missing.",
+                file=sys.stderr,
+            )
+            return 1
 
     mode = "APPLY" if args.apply else "DRY-RUN"
     print(

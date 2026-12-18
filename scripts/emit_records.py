@@ -229,13 +229,13 @@ def parse_channels_tsv(
     column over data rows, SKIPPING missing / '' / 'n/a' cells while still
     counting those rows toward nchans. Returns channel_type_counts=None when
     the 'type' column is absent or no row carried a usable type.
-    channel_names lists non-empty name cells in file order, or None when
-    none are available.
+    channel_names lists trimmed names in file order when every data row has
+    a usable name. Otherwise it is None.
     """
     lines = text.splitlines()
     if not lines:
         return None, None, None
-    header = [c.strip().lower() for c in lines[0].split("\t")]
+    header = [c.strip().lower() for c in lines[0].removeprefix("\ufeff").split("\t")]
     type_i = header.index("type") if "type" in header else None
     name_i = header.index("name") if "name" in header else None
     nchans = 0
@@ -246,8 +246,10 @@ def parse_channels_tsv(
             continue
         nchans += 1
         cols = row.split("\t")
-        if name_i is not None and name_i < len(cols) and cols[name_i].strip():
-            names.append(cols[name_i])
+        if name_i is not None and name_i < len(cols):
+            name = cols[name_i].strip()
+            if name and name.lower() != "n/a":
+                names.append(name)
         if type_i is None or len(cols) <= type_i:
             continue
         val = cols[type_i].strip()
@@ -258,7 +260,8 @@ def parse_channels_tsv(
     # A header-only channels.tsv (zero data rows) carries no channel info ->
     # return None for nchans so build_record's *ChannelCount sidecar fallback
     # can fire, instead of asserting an authoritative-but-wrong nchans=0.
-    return nchans or None, counts or None, names or None
+    channel_names = names if names and len(names) == nchans else None
+    return nchans or None, counts or None, channel_names
 
 
 # --- record assembly -----------------------------------------------------
