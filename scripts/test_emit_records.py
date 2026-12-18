@@ -6,11 +6,11 @@ No mocks, no fake data. We initialise an actual git repo in a tmp dir,
 commit a real BIDS-shaped tree (committed `*_eeg.json` sidecars carrying
 RecordingDuration/SamplingFrequency, `*_channels.tsv` with a type column,
 one primary stored as a real git-annex symlink AND one stored as a git
-blob, plus a root-level inherited sidecar), tag it v0.0.0, then invoke
+blob, plus a root-level inherited sidecar), tag it v1.2.0, then invoke
 emit_records.py against it and assert:
 
-  - the emitted records validate against the released neuroschema v0.3.0
-    schema (located at the sibling neuroschema checkout), and
+  - the emitted records validate against the released neuroschema v0.8.1
+    schema (from NEUROSCHEMA_SCHEMA_DIR or the sibling checkout), and
   - the derived fields are correct, including the no-sidecar /
     no-channels.tsv / no-RecordingDuration -> null branches and BIDS
     inheritance from the dataset root.
@@ -42,7 +42,16 @@ EMIT = HERE / "emit_records.py"
 
 # Sibling neuroschema checkout: ~/git/nemar/{nemarDatasets-github,neuroschema}
 NEUROSCHEMA_DIR = HERE.parent.parent / "neuroschema"
-NEUROSCHEMA_SCHEMA_DIR = NEUROSCHEMA_DIR / "schema"
+NEUROSCHEMA_SCHEMA_DIR = Path(
+    os.environ.get("NEUROSCHEMA_SCHEMA_DIR", str(NEUROSCHEMA_DIR / "schema"))
+)
+GIT_ENV = {
+    "PATH": os.environ.get("PATH", os.defpath),
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z",
+    "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z",
+}
 
 # Primary stored as a real git-annex symlink (locked mode).
 ANNEX_KEY = "SHA256E-s12345--abcdef0123456789.edf"
@@ -52,14 +61,15 @@ ANNEX_TARGET = f"../../.git/annex/objects/aa/bb/{ANNEX_KEY}/{ANNEX_KEY}"
 # Second subject's primary stored as a plain git blob (a stub byte payload;
 # Tier-1 never reads the primary's bytes, only enumerates the path).
 BLOB_REL_PATH = "sub-02/eeg/sub-02_task-rest_eeg.edf"
+HEADER_ONLY_REL_PATH = "sub-03/eeg/sub-03_task-rest_eeg.edf"
 
 
 def git(repo: Path, *args: str) -> str:
-    return subprocess.check_output(["git", "-C", str(repo), *args], text=True)
+    return subprocess.check_output(["git", "-C", str(repo), *args], text=True, env=GIT_ENV)
 
 
 def setup_repo(repo: Path) -> None:
-    """Initialise a real BIDS-shaped git repo and tag it v0.0.0.
+    """Initialise a real BIDS-shaped git repo and tag it v1.2.0.
 
     Tree:
       task-rest_eeg.json                        (ROOT sidecar; SF=256, PLF=60,
@@ -101,11 +111,12 @@ def setup_repo(repo: Path) -> None:
     (repo / "sub-01" / "eeg" / "sub-01_task-rest_eeg.json").write_text(
         json.dumps({"SamplingFrequency": 256, "RecordingDuration": 10}, indent=2)
     )
-    (repo / "sub-01" / "eeg" / "sub-01_task-rest_channels.tsv").write_text(
+    channels = repo / "sub-01" / "eeg" / "sub-01_task-rest_channels.tsv"
+    channels.write_text(
         "name\ttype\tunits\tstatus\n"
-        "Fp1\tEEG\tuV\tgood\n"
-        "Fp2\tEEG\tuV\tgood\n"
-        "VEOG\tEOG\tuV\tgood\n"
+        "Fz\tEEG\tuV\tgood\n"
+        "Cz\tEEG\tuV\tgood\n"
+        "Pz\tEOG\tuV\tgood\n"
     )
     # sub-01 primary as a real annex-style symlink (locked mode).
     annex_path = repo / ANNEX_REL_PATH
@@ -116,17 +127,21 @@ def setup_repo(repo: Path) -> None:
     (repo / "sub-02" / "eeg").mkdir(parents=True)
     (repo / BLOB_REL_PATH).write_bytes(b"EDFSTUB\x00not-real-edf-bytes")
 
+    header_only = repo / HEADER_ONLY_REL_PATH
+    header_only.parent.mkdir(parents=True)
+    header_only.write_bytes(b"EDFSTUB")
+    header_only.with_name("sub-03_task-rest_channels.tsv").write_text("name\ttype\n")
+
     git(repo, "add", "-A")
-    env = os.environ.copy()
-    env["GIT_AUTHOR_DATE"] = "2026-01-01T00:00:00Z"
-    env["GIT_COMMITTER_DATE"] = "2026-01-01T00:00:00Z"
-    subprocess.check_call(
-        ["git", "-C", str(repo), "commit", "-q", "-m", "Initial dataset"], env=env
-    )
-    git(repo, "tag", "v0.0.0")
+    git(repo, "commit", "-q", "-m", "Initial dataset")
+    git(repo, "tag", "-a", "v1.2.0", "-m", "Dataset release")
+
+    # HEAD differs from the release in both commit and metadata.
+    channels.write_text("name\ttype\nChangedAtHead\tEEG\n")
+    git(repo, "commit", "-qam", "Change channels after release")
 
 
-def run_emit(repo: Path, out: Path) -> subprocess.CompletedProcess:
+def run_emit(repo: Path, out: Path, *, version: str = "1.2.0") -> subprocess.CompletedProcess:
     """Invoke emit_records.py against the tmp repo."""
     return subprocess.run(
         [
@@ -135,7 +150,7 @@ def run_emit(repo: Path, out: Path) -> subprocess.CompletedProcess:
             "--dataset-id",
             "nm099999",
             "--version",
-            "0.0.0",
+            version,
             "--repo-dir",
             str(repo),
             "--out-dir",
@@ -144,56 +159,39 @@ def run_emit(repo: Path, out: Path) -> subprocess.CompletedProcess:
         check=True,
         capture_output=True,
         text=True,
+        env=GIT_ENV,
     )
 
 
 def _neuroschema_validate(records: list[dict]) -> list[str] | None:
-    """Validate each record through the neuroschema ROOT envelope (which
-    dispatches doc_type 'record' -> core/record.schema.json) using the
-    released v0.3.0 schema in the sibling checkout.
-
-    Returns a list of "[i] path: message" error strings ([] when all valid),
-    or None when the validator is unavailable (sibling checkout missing or
-    jsonschema not installed) so the caller can skip rather than fail.
-    """
+    """Validate each record through the released neuroschema root envelope."""
     if not NEUROSCHEMA_SCHEMA_DIR.is_dir():
+        if "NEUROSCHEMA_SCHEMA_DIR" in os.environ:
+            raise FileNotFoundError(NEUROSCHEMA_SCHEMA_DIR)
         return None
+
+    # The validation job checks out the tagged source; the local gate installs
+    # the tagged package and supplies the schema files from the same tag.
+    source = str(NEUROSCHEMA_SCHEMA_DIR.parent / "src")
+    if source not in sys.path:
+        sys.path.append(source)
     try:
-        from jsonschema import Draft202012Validator, RefResolver
-    except ImportError:
+        from neuroschema.validate import validate_document
+    except ModuleNotFoundError:
+        if "NEUROSCHEMA_SCHEMA_DIR" in os.environ:
+            raise
         return None
 
-    # Build the URI->schema store once (mirrors neuroschema.validate._build_store):
-    # both the $id and the file:// URL form so relative $refs resolve either way.
-    store: dict[str, dict] = {}
-    for schema_file in NEUROSCHEMA_SCHEMA_DIR.rglob("*.schema.json"):
-        with open(schema_file) as fh:
-            schema = json.load(fh)
-        if "$id" in schema:
-            rel = schema_file.relative_to(NEUROSCHEMA_SCHEMA_DIR)
-            store[f"file://{NEUROSCHEMA_SCHEMA_DIR}/{rel}"] = schema
-            store[schema["$id"]] = schema
-    root_path = NEUROSCHEMA_SCHEMA_DIR / "neuroschema.schema.json"
-    with open(root_path) as fh:
-        root = json.load(fh)
-
-    # IMPORTANT: build a FRESH RefResolver + validator per document, exactly as
-    # neuroschema.validate.validate_document does. A single shared RefResolver
-    # carries a mutable scope stack across validations; reusing it across
-    # records corrupts the base URI for relative $refs ("core/record.schema.json"
-    # resolving against a leftover "definitions/" scope). Per-doc resolvers
-    # keep each validation hermetic.
+    root = NEUROSCHEMA_SCHEMA_DIR / "neuroschema.schema.json"
+    expected_id = "https://raw.githubusercontent.com/nemarOrg/neuroschema/v0.8.1/schema/neuroschema.schema.json"
+    if json.loads(root.read_text())["$id"] != expected_id:
+        raise ValueError(f"{root} must be from neuroschema v0.8.1")
     errors: list[str] = []
     for i, doc in enumerate(records):
-        resolver = RefResolver(
-            base_uri=f"file://{NEUROSCHEMA_SCHEMA_DIR}/", referrer=root, store=store
-        )
-        validator = Draft202012Validator(root, resolver=resolver)
-        for e in sorted(validator.iter_errors(doc), key=lambda e: list(e.path)):
+        for e in validate_document(doc, schema_dir=NEUROSCHEMA_SCHEMA_DIR):
             path = ".".join(str(p) for p in e.absolute_path) or "(root)"
             errors.append(f"[{i}] {path}: {e.message}")
     return errors
-
 
 class EmitRecordsRealGitTests(unittest.TestCase):
     @classmethod
@@ -203,8 +201,13 @@ class EmitRecordsRealGitTests(unittest.TestCase):
         cls.repo = cls.tmp / "repo"
         cls.out = cls.tmp / "out"
         setup_repo(cls.repo)
-        cls.proc = run_emit(cls.repo, cls.out)
+        cls.clone = cls.tmp / "no-checkout"
+        git(cls.tmp, "clone", "--quiet", "--no-checkout", str(cls.repo), str(cls.clone))
+        cls.proc = run_emit(cls.clone, cls.out)
         cls.records = json.loads((cls.out / "records.json").read_text())
+        tagged_out = cls.tmp / "out-tagged"
+        run_emit(cls.clone, tagged_out, version="v1.2.0")
+        cls.tagged_records = json.loads((tagged_out / "records.json").read_text())
         cls.by_path = {r["bids_relpath"]: r for r in cls.records}
 
     @classmethod
@@ -222,17 +225,16 @@ class EmitRecordsRealGitTests(unittest.TestCase):
     def test_records_is_json_array(self):
         self.assertIsInstance(self.records, list)
 
-    def test_both_primaries_enumerated(self):
-        # One annex-symlink primary, one git-blob primary -> two records,
-        # regardless of annex storage mode.
+    def test_primaries_enumerated(self):
+        # The annex-symlink primary and both git-blob primaries are records.
         self.assertEqual(
-            set(self.by_path.keys()), {ANNEX_REL_PATH, BLOB_REL_PATH}
+            set(self.by_path.keys()), {ANNEX_REL_PATH, BLOB_REL_PATH, HEADER_ONLY_REL_PATH}
         )
 
-    # ---- neuroschema v0.3.0 validation --------------------------------------
+    # ---- neuroschema v0.8.1 validation --------------------------------------
 
-    def test_records_validate_against_neuroschema_v030(self):
-        errors = _neuroschema_validate(self.records)
+    def test_records_validate_against_neuroschema_v081(self):
+        errors = _neuroschema_validate(self.records + self.tagged_records)
         if errors is None:
             self.skipTest(
                 "neuroschema sibling checkout or jsonschema unavailable; "
@@ -278,9 +280,31 @@ class EmitRecordsRealGitTests(unittest.TestCase):
             rec["signal_summary"]["channel_type_counts"], {"EEG": 2, "EOG": 1}
         )
 
+    def test_annex_record_channel_names_from_tagged_tree_in_file_order(self):
+        rec = self.by_path[ANNEX_REL_PATH]
+        self.assertEqual(rec["signal_summary"]["channel_names"], ["Fz", "Cz", "Pz"])
+
+    def test_header_only_channels_tsv_yields_null_channel_names(self):
+        rec = self.by_path[HEADER_ONLY_REL_PATH]
+        self.assertIsNone(rec["signal_summary"]["channel_names"])
+
+    def test_bare_and_tagged_version_input_emit_bare_version(self):
+        for records in (self.records, self.tagged_records):
+            self.assertTrue(records)
+            for rec in records:
+                self.assertEqual(rec["provenance"]["version"], "1.2.0")
+
+    def test_source_commit_is_peeled_from_annotated_tag(self):
+        commit = git(self.clone, "rev-parse", "v1.2.0^{commit}").strip()
+        self.assertNotEqual(commit, git(self.clone, "rev-parse", "v1.2.0").strip())
+        head = git(self.clone, "rev-parse", "HEAD").strip()
+        for rec in self.records + self.tagged_records:
+            source_commit = rec["provenance"]["source_commit"]
+            self.assertEqual(source_commit, commit)
+            self.assertNotEqual(source_commit, head)
+
     def test_annex_record_provenance_digested_at(self):
         rec = self.by_path[ANNEX_REL_PATH]
-        self.assertEqual(set(rec["provenance"].keys()), {"digested_at"})
         self.assertTrue(rec["provenance"]["digested_at"].endswith("Z"))
         # No forbidden duration_source key anywhere.
         self.assertNotIn("duration_source", rec["provenance"])
@@ -306,6 +330,7 @@ class EmitRecordsRealGitTests(unittest.TestCase):
         # sub-02 has NO channels.tsv and no *ChannelCount fallback -> null.
         self.assertIsNone(rec["signal_summary"]["nchans"])
         self.assertIsNone(rec["signal_summary"]["channel_type_counts"])
+        self.assertIsNone(rec["signal_summary"]["channel_names"])
 
 
 class EmitRecordsNoSidecarTests(unittest.TestCase):
@@ -332,13 +357,8 @@ class EmitRecordsNoSidecarTests(unittest.TestCase):
             b"EDFSTUB\x00"
         )
         git(cls.repo, "add", "-A")
-        env = os.environ.copy()
-        env["GIT_AUTHOR_DATE"] = "2026-01-01T00:00:00Z"
-        env["GIT_COMMITTER_DATE"] = "2026-01-01T00:00:00Z"
-        subprocess.check_call(
-            ["git", "-C", str(cls.repo), "commit", "-q", "-m", "bare"], env=env
-        )
-        git(cls.repo, "tag", "v0.0.0")
+        git(cls.repo, "commit", "-q", "-m", "bare")
+        git(cls.repo, "tag", "v1.2.0")
         run_emit(cls.repo, cls.out)
         cls.records = json.loads((cls.out / "records.json").read_text())
 
@@ -362,6 +382,7 @@ class EmitRecordsNoSidecarTests(unittest.TestCase):
                 "ntimes": None,
                 "recording_duration": None,
                 "channel_type_counts": None,
+                "channel_names": None,
             },
         )
 
@@ -390,28 +411,49 @@ class ParseChannelsTsvUnitTests(unittest.TestCase):
             "C\t\tuV\n"
             "D\tEOG\tuV\n"
         )
-        nchans, counts = self.parse(text)
+        nchans, counts, names = self.parse(text)
         self.assertEqual(nchans, 4)  # all 4 rows count toward nchans
         self.assertEqual(counts, {"EEG": 1, "EOG": 1})  # n/a + empty skipped
+        self.assertEqual(names, ["A", "B", "C", "D"])
 
     def test_no_type_column_yields_null_counts(self):
         text = "name\tunits\nA\tuV\nB\tuV\n"
-        nchans, counts = self.parse(text)
+        nchans, counts, names = self.parse(text)
         self.assertEqual(nchans, 2)
         self.assertIsNone(counts)
+        self.assertEqual(names, ["A", "B"])
+
+    def test_bom_prefixed_header(self):
+        self.assertEqual(self.parse("\ufeffname\ttype\nFz\tEEG\n"), (1, {"EEG": 1}, ["Fz"]))
+
+    def test_channel_names_are_trimmed(self):
+        self.assertEqual(self.parse("name\ttype\n  Fz  \tEEG\n"), (1, {"EEG": 1}, ["Fz"]))
+
+    def test_unusable_name_yields_null_instead_of_partial_names(self):
+        for row in ("EEG\t   ", "EEG", "EEG\tn/a"):
+            with self.subTest(row=row):
+                self.assertEqual(self.parse(f"type\tname\nEEG\tFz\n{row}\n"), (2, {"EEG": 2}, None))
+
+    def test_no_name_column_yields_null_names(self):
+        nchans, counts, names = self.parse("type\nEEG\n")
+        self.assertEqual(nchans, 1)
+        self.assertEqual(counts, {"EEG": 1})
+        self.assertIsNone(names)
 
     def test_short_row_missing_type_cell(self):
         text = "name\ttype\nA\tEEG\nB\n"  # row B has no type cell
-        nchans, counts = self.parse(text)
+        nchans, counts, names = self.parse(text)
         self.assertEqual(nchans, 2)
         self.assertEqual(counts, {"EEG": 1})
+        self.assertEqual(names, ["A", "B"])
 
     def test_header_only_channels_tsv_yields_null_nchans(self):
         # Zero data rows -> nchans None (not 0) so the *ChannelCount sidecar
         # fallback can fire in build_record.
-        nchans, counts = self.parse("name\ttype\tunits\n")
+        nchans, counts, names = self.parse("name\ttype\tunits\n")
         self.assertIsNone(nchans)
         self.assertIsNone(counts)
+        self.assertIsNone(names)
 
 
 class ModalityConfigUnitTests(unittest.TestCase):

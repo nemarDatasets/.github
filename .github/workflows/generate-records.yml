@@ -4,7 +4,7 @@ name: Generate Records
 #
 # Sibling to generate-manifest.yml. Where that workflow emits one
 # VersionManifest + summary per dataset version, this one emits a JSON
-# ARRAY of neuroschema v0.3.0 `record` documents -- one per primary signal
+# ARRAY of neuroschema v0.8.1 `record` documents -- one per primary signal
 # file -- from a git-tree walk on a managed runner (no annex download, no
 # biosigIO/MNE). Recording duration / sample counts come from the BIDS
 # sidecar; absent ones are emitted as null for a Tier-2 backfill.
@@ -54,7 +54,7 @@ jobs:
       DATASET_ID: ${{ github.event.client_payload.dataset_id || inputs.dataset_id }}
       VERSION: ${{ github.event.client_payload.version || inputs.version }}
       # Pin to the released neuroschema so the validation step is reproducible.
-      NEUROSCHEMA_VERSION: "0.3.0"
+      NEUROSCHEMA_VERSION: "0.8.1"
       AWS_DEFAULT_REGION: us-east-2
       S3_BUCKET: nemar
     steps:
@@ -135,7 +135,7 @@ jobs:
           head -c 2000 /tmp/out/records.json || true
           echo
 
-      - name: Validate records.json against neuroschema v0.3.0
+      - name: Validate records.json against neuroschema v0.8.1
         id: validate-records
         run: |
           set -euo pipefail

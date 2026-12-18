@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-NEMAR Tier-1 record emitter (neuroschema v0.3.0 `record` docs).
+NEMAR Tier-1 record emitter (neuroschema v0.8.1 `record` docs).
 
 Sibling to scripts/emit_manifest.py. Where emit_manifest.py emits one
 VersionManifest + summary for the whole dataset version, this script emits
@@ -42,7 +42,7 @@ import json
 import os
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 # --- primary file classification -----------------------------------------
@@ -148,15 +148,7 @@ def detect_datatype(path: str) -> str | None:
 
 
 def _read_repo_text(repo_dir: str, head: str, path: str) -> str | None:
-    """Read a git-tracked text file at `head`. Uses the working tree when
-    present (local mode), else falls back to `git cat-file` -- the workflow
-    clones `--no-checkout`, so there is no working tree there. None if
-    unreadable. Reused verbatim from generate_zarr.py."""
-    try:
-        with open(os.path.join(repo_dir, path), encoding="utf-8") as fh:
-            return fh.read()
-    except OSError:
-        pass
+    """Read text from the tagged commit, including in a no-checkout clone."""
     try:
         return subprocess.check_output(
             ["git", "-C", repo_dir, "cat-file", "blob", f"{head}:{path}"],
@@ -227,41 +219,49 @@ def merged_sidecar(
     return merged
 
 
-def parse_channels_tsv(text: str) -> tuple[int | None, dict[str, int] | None]:
-    """Parse a BIDS channels.tsv -> (nchans, channel_type_counts).
+def parse_channels_tsv(
+    text: str,
+) -> tuple[int | None, dict[str, int] | None, list[str] | None]:
+    """Parse a BIDS channels.tsv -> (nchans, channel_type_counts, channel_names).
 
     nchans = number of non-empty data rows (authoritative over any sidecar
     *ChannelCount). channel_type_counts tallies the (uppercased) 'type'
     column over data rows, SKIPPING missing / '' / 'n/a' cells while still
     counting those rows toward nchans. Returns channel_type_counts=None when
     the 'type' column is absent or no row carried a usable type.
+    channel_names lists trimmed names in file order when every data row has
+    a usable name. Otherwise it is None.
     """
     lines = text.splitlines()
     if not lines:
-        return None, None
-    header = [c.strip().lower() for c in lines[0].split("\t")]
+        return None, None, None
+    header = [c.strip().lower() for c in lines[0].removeprefix("\ufeff").split("\t")]
     type_i = header.index("type") if "type" in header else None
+    name_i = header.index("name") if "name" in header else None
     nchans = 0
     counts: dict[str, int] = {}
+    names: list[str] = []
     for row in lines[1:]:
         if not row.strip():
             continue
         nchans += 1
-        if type_i is None:
-            continue
         cols = row.split("\t")
-        if len(cols) <= type_i:
+        if name_i is not None and name_i < len(cols):
+            name = cols[name_i].strip()
+            if name and name.lower() != "n/a":
+                names.append(name)
+        if type_i is None or len(cols) <= type_i:
             continue
         val = cols[type_i].strip()
         if not val or val.lower() == "n/a":
             continue
         key = val.upper()
         counts[key] = counts.get(key, 0) + 1
-    channel_type_counts = counts if (type_i is not None and counts) else None
     # A header-only channels.tsv (zero data rows) carries no channel info ->
     # return None for nchans so build_record's *ChannelCount sidecar fallback
     # can fire, instead of asserting an authoritative-but-wrong nchans=0.
-    return (nchans if nchans > 0 else None), channel_type_counts
+    channel_names = names if names and len(names) == nchans else None
+    return nchans or None, counts or None, channel_names
 
 
 # --- record assembly -----------------------------------------------------
@@ -272,11 +272,12 @@ def build_record(
     dataset_id: str,
     relpath: str,
     repo_dir: str,
-    head: str,
+    source_commit: str,
+    version: str,
     head_files: set[str],
     digested_at: str,
 ) -> dict | None:
-    """Assemble one neuroschema v0.3.0 `record` doc for a primary file.
+    """Assemble one neuroschema v0.8.1 `record` doc for a primary file.
 
     Returns None (with a ::warning::) when the BIDS suffix is not a known
     modality, since `modality` is a REQUIRED field and we will not emit an
@@ -300,7 +301,7 @@ def build_record(
     }
 
     # Sidecar (`_<suffix>.json`) resolved + merged by BIDS inheritance.
-    sidecar = merged_sidecar(repo_dir, head, relpath, head_files, f"_{suffix}.json")
+    sidecar = merged_sidecar(repo_dir, source_commit, relpath, head_files, f"_{suffix}.json")
     sf = sidecar.get("SamplingFrequency")
     if not (isinstance(sf, (int, float)) and not isinstance(sf, bool)):
         sf = None
@@ -316,12 +317,13 @@ def build_record(
     # by the SAME inheritance chain (most-specific-wins).
     nchans: int | None = None
     channel_type_counts: dict[str, int] | None = None
+    channel_names: list[str] | None = None
     chain = resolve_chain(relpath, head_files, "_channels.tsv")
     ch_text: str | None = None
     if chain:
-        ch_text = _read_repo_text(repo_dir, head, chain[-1])  # most specific
+        ch_text = _read_repo_text(repo_dir, source_commit, chain[-1])  # most specific
     if ch_text:
-        nchans, channel_type_counts = parse_channels_tsv(ch_text)
+        nchans, channel_type_counts, channel_names = parse_channels_tsv(ch_text)
 
     # Fall back to the sidecar *ChannelCount fields when channels.tsv is
     # absent (or yielded no rows).
@@ -354,8 +356,13 @@ def build_record(
             "ntimes": ntimes,
             "recording_duration": dur,
             "channel_type_counts": channel_type_counts,
+            "channel_names": channel_names,
         },
-        "provenance": {"digested_at": digested_at},
+        "provenance": {
+            "digested_at": digested_at,
+            "version": version,
+            "source_commit": source_commit,
+        },
     }
     # signal_properties is optional; only emit it when we actually have a
     # SamplingFrequency. sampling_frequency lives ONLY here (signal_summary
@@ -370,10 +377,11 @@ def build_records(*, dataset_id: str, version: str, repo_dir: str) -> list[dict]
     """Walk the git tree at v<version> and emit one record doc per primary file."""
     bare_version = version.lstrip("v")
     tag = f"v{bare_version}"
+    source_commit = run(["git", "-C", repo_dir, "rev-parse", f"{tag}^{{commit}}"]).strip()
 
     # The full name-list at the tag, used both as the primary enumeration and
     # as the inheritance resolver's `head_files` corpus (sidecars/channels.tsv).
-    names = run(["git", "-C", repo_dir, "ls-tree", "-r", "--name-only", tag])
+    names = run(["git", "-C", repo_dir, "ls-tree", "-r", "--name-only", source_commit])
     head_files: set[str] = set()
     for line in names.splitlines():
         path = line.strip()
@@ -381,12 +389,11 @@ def build_records(*, dataset_id: str, version: str, repo_dir: str) -> list[dict]
             continue
         # emit_manifest.py's isInternal() policy, plus skip derived/source
         # trees so only raw recordings become records.
-        if path.startswith(".git/") or path.startswith(".github/"):
+        if path.startswith((".git/", ".github/")):
             continue
         if (
-            path.startswith("derivatives/")
+            path.startswith(("derivatives/", "sourcedata/"))
             or "/derivatives/" in path
-            or path.startswith("sourcedata/")
             or "/sourcedata/" in path
         ):
             continue
@@ -395,7 +402,7 @@ def build_records(*, dataset_id: str, version: str, repo_dir: str) -> list[dict]
     primaries = sorted(p for p in head_files if is_primary(p))
 
     # Match JS Date#toISOString(): millisecond precision, trailing Z.
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     digested_at = now.strftime("%Y-%m-%dT%H:%M:%S.") + f"{now.microsecond // 1000:03d}Z"
 
     records: list[dict] = []
@@ -404,7 +411,8 @@ def build_records(*, dataset_id: str, version: str, repo_dir: str) -> list[dict]
             dataset_id=dataset_id,
             relpath=relpath,
             repo_dir=repo_dir,
-            head=tag,
+            source_commit=source_commit,
+            version=bare_version,
             head_files=head_files,
             digested_at=digested_at,
         )
