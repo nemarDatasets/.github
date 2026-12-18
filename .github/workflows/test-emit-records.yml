@@ -4,7 +4,7 @@ name: Test emit_records
 # Real-git assertions (no mocks): annex-symlink + git-blob primaries,
 # BIDS sidecar inheritance from root, channels.tsv nchans/type tally,
 # null branches (no sidecar / no channels.tsv / no RecordingDuration),
-# and neuroschema v0.3.0 record validation.
+# and neuroschema v0.8.1 record validation.
 
 on:
   push:
@@ -37,7 +37,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: nemarOrg/neuroschema
-          ref: v0.3.0
+          ref: v0.8.1
           path: neuroschema-src
       - name: Stage neuroschema as the test's sibling checkout
         # test_emit_records.py looks for the schema at ../neuroschema/schema
