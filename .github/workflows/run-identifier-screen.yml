@@ -31,10 +31,8 @@ name: Run Identifier Screen
 # is inside this job's timeout (45), so a slow dataset reports `unchecked` rather than
 # vanishing.
 #
-# ROLLOUT ORDER. The script lives in nemarOrg/nemar-cli and is checked out at `main`,
-# so it must be released there before this workflow can pass. Until then a dispatch
-# fails at the script step and the failure callback produces the Worker's "did not
-# run" path, which is the designed degradation and not an outage.
+# HOTFIX (nemarOrg/nemar-cli#3290): pin the reviewed, dependency-free scanner
+# revision until the fix lands on CLI main. Keep that revision reachable until repinned.
 #
 # `nemar_cli_ref` exists for workflow_dispatch only (testing a script change before it
 # reaches main). A repository_dispatch payload can never choose which code runs with
@@ -45,7 +43,7 @@ name: Run Identifier Screen
 #   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY the pair generate-records.yml uses. The screen
 #                                            only READS s3://nemar, but this pair can also
 #                                            write it, and the script is checked out from
-#                                            nemar-cli `main`: a dedicated read-only key
+#                                            the pinned CLI revision: a dedicated read-only key
 #                                            would shrink that blast radius.
 
 on:
@@ -68,10 +66,9 @@ on:
         type: string
         default: "0"
       nemar_cli_ref:
-        description: "nemarOrg/nemar-cli ref that holds the screen script"
+        description: "Optional nemarOrg/nemar-cli ref; defaults to the pinned scanner"
         required: false
         type: string
-        default: "main"
 
 # Zero default GITHUB_TOKEN scope: the dataset clone uses a per-repo App token, the
 # nemar-cli checkout is a public repository, and the callback is token-authenticated.
@@ -96,7 +93,7 @@ jobs:
       REQUEST_ID: ${{ github.event.client_payload.request_id || inputs.request_id || '0' }}
       CALLBACK_URL: ${{ github.event.client_payload.callback_url }}
       # Honored for workflow_dispatch only; a dispatch payload cannot pick the code.
-      NEMAR_CLI_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.nemar_cli_ref || 'main' }}
+      NEMAR_CLI_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.nemar_cli_ref || '5db55015992ee911cc781e68a4f2955ceebe0aef' }}
     steps:
       # The token comes from client_payload, not `secrets.*`, so Actions has no reason to
       # know it is sensitive and will not redact it unless told. This step must be the
