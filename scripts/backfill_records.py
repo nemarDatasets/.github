@@ -284,10 +284,18 @@ def main(
         plan = select_missing_records(plan, opener=opener, data_base=data_base, delay=args.sleep)
         if args.apply and len(plan) == probe_count and probe_count > 1:
             print(
-                f"Aborting --apply: all {probe_count} probed records.json snapshots are missing.",
+                f"Aborting --apply: all {probe_count} probed records.json snapshots are missing; "
+                "if this is expected, dispatch named datasets with --dataset, or use --all.",
                 file=sys.stderr,
             )
             return 1
+        if not args.apply and probe_count > 0 and len(plan) == probe_count:
+            print(
+                f"::warning::All {probe_count} probed records.json snapshots are missing; "
+                "if this is expected, dispatch named datasets with --dataset, or use --all.",
+                file=sys.stderr,
+                flush=True,
+            )
 
     mode = "APPLY" if args.apply else "DRY-RUN"
     print(

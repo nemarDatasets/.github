@@ -203,6 +203,17 @@ class MissingRecordsTests(unittest.TestCase):
         self.assertIn("control dataset on007052@1.0.0 records.json returned 404", err)
         self.assertEqual(self.probes, [("/on007052/v1.0.0/records.json", "nemar-records-backfill")])
 
+    def test_all_apply_aborts_when_control_has_no_public_latest_version(self):
+        out, err = self.run_backfill(
+            "--all", "--apply", "--control-dataset", "nm999999",
+            dispatch_workflow=self.unexpected_dispatch, expected_code=1,
+        )
+        self.assertEqual(out, "")
+        self.assertIn(
+            "Aborting --apply: control dataset nm999999 has no public latest version.", err
+        )
+        self.assertEqual(self.probes, [])
+
     def test_missing_apply_aborts_when_all_selected_snapshots_are_missing(self):
         self.statuses["/nm000132/v1.1.1/records.json"] = 404
         self.statuses["/on007053/v2.0.0/records.json"] = 404
@@ -211,7 +222,29 @@ class MissingRecordsTests(unittest.TestCase):
             dispatch_workflow=self.unexpected_dispatch, expected_code=1,
         )
         self.assertIn("present=0 missing=3 unknown=0", out)
-        self.assertIn("all 3 probed records.json snapshots are missing", err)
+        self.assertIn(
+            "all 3 probed records.json snapshots are missing; if this is expected, "
+            "dispatch named datasets with --dataset, or use --all.",
+            err,
+        )
+
+    def test_missing_dry_run_warns_when_all_probed_snapshots_are_missing(self):
+        self.statuses.update(
+            {
+                "/nm000103/v3.0.0/records.json": 404,
+                "/nm000132/v1.1.1/records.json": 404,
+                "/on007052/v1.0.0/records.json": 404,
+                "/on007053/v2.0.0/records.json": 404,
+            }
+        )
+        out, err = self.run_backfill("--missing", dispatch_workflow=self.unexpected_dispatch)
+        self.assertIn("present=0 missing=4 unknown=0", out)
+        self.assertIn(
+            "::warning::All 4 probed records.json snapshots are missing; if this is expected, "
+            "dispatch named datasets with --dataset, or use --all.",
+            err,
+        )
+        self.assertIn("would dispatch: nm000103  version=3.0.0", out)
 
     def test_missing_apply_allows_one_missing_snapshot(self):
         dispatched = []
