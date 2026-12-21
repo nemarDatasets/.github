@@ -45,6 +45,11 @@ name: Run Identifier Screen
 #                                            write it, and the script is checked out from
 #                                            the pinned CLI revision: a dedicated read-only key
 #                                            would shrink that blast radius.
+#   NEMAR_WEBHOOK_TOKEN                      the storage lookup step only; the screen never
+#                                            sees it.
+#
+# The scanner must be a CLI revision that reads STORAGE_ROOT (nemarOrg/nemar-cli#3320).
+# An older one ignores it and looks under `<id>/`, where a staged dataset has nothing.
 
 on:
   repository_dispatch:
@@ -156,6 +161,22 @@ jobs:
           fi
           echo "Inputs OK: dataset_id=$DATASET_ID request_id=$REQUEST_ID"
 
+      - name: Checkout .github (for scripts/storage_location.py)
+        uses: actions/checkout@v4
+        with:
+          path: nemar-dotgithub
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      # Where the dataset is stored, asked now and never assumed (nemarOrg/nemar-cli
+      # ADR 0194). The screen reads the source of a dataset that is being
+      # promoted, which is complete until the promotion ends.
+      - name: Ask NEMAR where the dataset is stored
+        id: storage-location
+        env:
+          NEMAR_WEBHOOK_TOKEN: ${{ secrets.NEMAR_WEBHOOK_TOKEN }}
+        run: python3 -I -S nemar-dotgithub/scripts/storage_location.py read
+
       - name: Mint per-repo App token
         id: app-token
         uses: actions/create-github-app-token@v1
@@ -201,6 +222,7 @@ jobs:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           WORKFLOW_RUN_ID: ${{ github.run_id }}
           S3_BUCKET: nemar
+          STORAGE_ROOT: ${{ steps.storage-location.outputs.root }}
           SCREEN_DEADLINE_MS: "2100000"
         run: bun run --no-install nemar-cli/scripts/identifier-screen-ci.ts
 
