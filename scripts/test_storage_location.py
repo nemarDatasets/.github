@@ -12,6 +12,7 @@ Run:
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
@@ -19,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -80,7 +82,7 @@ class LookupTest(unittest.TestCase):
             "DATASET_ID": dataset_id,
             "NEMAR_WEBHOOK_TOKEN": token,
             "NEMAR_API_BASE": f"http://127.0.0.1:{self.server.server_address[1]}",
-            "STORAGE_LOCATION_RETRY_SECONDS": "0.01",
+            "STORAGE_LOCATION_WAIT_SCALE": "0.0005",
             "GITHUB_OUTPUT": str(output),
         }
         proc = subprocess.run(
@@ -107,7 +109,9 @@ class LookupTest(unittest.TestCase):
                 self.assertEqual(self.requests, [(f"/webhooks/storage-location/{ID}", TOKEN)])
 
     def test_a_writer_stops_while_the_dataset_is_promoted(self):
-        self.assertIn("being promoted", self.refused("write", (200, PROMOTING)).stderr)
+        stderr = self.refused("write", (200, PROMOTING)).stderr
+        self.assertIn("being promoted", stderr)
+        self.assertIn("start the job again when the promotion has ended", stderr)
 
     def test_a_client_error_or_a_redirect_is_final(self):
         for status in (301, 302, 400, 401, 403, 404, 204):
@@ -116,8 +120,8 @@ class LookupTest(unittest.TestCase):
                 self.refused("read", (status, b""), (200, PUBLIC))
                 self.assertEqual(len(self.requests), 1)
 
-    def test_a_server_error_or_a_hang_up_is_retried(self):
-        for first in ((500, b""), (503, b""), (0, None)):
+    def test_a_passing_failure_is_retried(self):
+        for first in ((500, b""), (503, b""), (408, b""), (429, b""), (0, None)):
             with self.subTest(first[0]):
                 proc, output = self.ask("write", first, (200, PREPUBLISH))
                 self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -125,10 +129,28 @@ class LookupTest(unittest.TestCase):
                 self.assertEqual(len(self.requests), 2)
 
     def test_retries_are_bounded(self):
-        for status in (500, 0):
+        for status in (500, 429, 408, 0):
             with self.subTest(status):
                 self.refused("read", (status, b""))
-                self.assertEqual(len(self.requests), 3)
+                self.assertEqual(len(self.requests), 6)
+
+    def test_the_last_attempt_can_still_answer(self):
+        proc, output = self.ask("read", *[(429, b"")] * 5, (200, PUBLIC))
+        self.assertEqual((proc.returncode, output), (0, f"root={ID}/\n"), proc.stderr)
+
+    def test_the_real_waits_fit_the_jobs(self):
+        spec = importlib.util.spec_from_file_location("storage_location", SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.assertEqual(module.WAIT_SECONDS, (10, 20, 40, 60, 60))
+        worst = sum(module.WAIT_SECONDS) + 6 * module.TIMEOUT_SECONDS
+        # The screen script may use 35 minutes of its job, and the job needs time around it.
+        screen = load("run-identifier-screen")["jobs"]["screen"]
+        run, = [s for s in screen["steps"] if s.get("id") == "screen"]
+        spare = screen["timeout-minutes"] * 60 - int(run["env"]["SCREEN_DEADLINE_MS"]) / 1000
+        self.assertLessEqual(worst + 300, spare)
+        for path in WORKFLOWS.glob("*.yml"):
+            self.assertNotIn("STORAGE_LOCATION_WAIT_SCALE", path.read_text())
 
     def test_no_server_at_all_is_refused(self):
         self.server.shutdown()
@@ -198,6 +220,12 @@ def load(name: str) -> dict:
 
 def code_of(text: str) -> str:
     return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith(("#", "//")))
+
+
+def archive_script() -> str:
+    text = (WORKFLOWS / "run-generate-archive.yml").read_text()
+    body = text.split("<< 'ARCHIVE_SCRIPT'\n", 1)[1].split("ARCHIVE_SCRIPT\n", 1)[0]
+    return textwrap.dedent(code_of(body))
 
 
 class WiringTest(unittest.TestCase):
@@ -281,14 +309,102 @@ class WiringTest(unittest.TestCase):
                         self.assertEqual(proc.stdout, root + tail)
 
     def test_the_archive_script_uses_the_root_for_every_key(self):
-        text = (WORKFLOWS / "run-generate-archive.yml").read_text()
-        self.assertIn('var s3Key = STORAGE_ROOT + "archives/" + DATASET_ID + "_v" + VERSION + ".zip";', text)
-        self.assertIn('getAnnexObject(s3, STORAGE_ROOT + "objects/" + annexKey)', text)
+        """Every code line that names the root, exactly, so no default can be added to one."""
+        lines = [line.strip() for line in archive_script().splitlines() if "STORAGE_ROOT" in line]
+        self.assertEqual(lines, [
+            "var STORAGE_ROOT = process.env.STORAGE_ROOT;",
+            'if (!STORAGE_ROOT) throw new Error("STORAGE_ROOT is not set");',
+            'var s3Key = STORAGE_ROOT + "archives/" + DATASET_ID + "_v" + VERSION + ".zip";',
+            'item.p = getAnnexObject(s3, STORAGE_ROOT + "objects/" + annexKey).then(',
+        ])
 
     def test_the_manifest_failure_report_can_name_the_lookup(self):
         step, = [s for s in load("generate-manifest")["jobs"]["manifest"]["steps"] if s.get("id") == "failed-step"]
         self.assertEqual(step["env"]["OUTCOME_STORAGE_LOCATION"], "${{ steps.storage-location.outcome }}")
         self.assertIn('"storage-location:$OUTCOME_STORAGE_LOCATION"', step["run"])
+
+
+class PublicLogTest(unittest.TestCase):
+    """Nothing about a dataset's files reaches the log: counts, sizes and fixed words only."""
+
+    def test_the_archive_script_prints_no_name_and_no_error_text(self):
+        code = archive_script()
+        calls = re.findall(r"console\.\w+\((.*)\);", code)
+        self.assertGreater(len(calls), 10)
+        for call in calls:
+            with self.subTest(call):
+                bare = re.sub(r"errorLabel\((e|err)\)", "", re.sub(r'"[^"]*"', "", call))
+                self.assertNotRegex(bare, r"\b(rel|full|filePath|annexKey|key|e|err|message|item)\b")
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_an_error_label_never_quotes_the_error(self):
+        code = archive_script()
+        function = code[code.index("function errorLabel"):code.index("function resolveAnnexKey")]
+        cases = {
+            'Object.assign(new Error("open sub-secret"), {code: "ENOENT", path: "sub-secret"})': "ENOENT",
+            'Object.assign(new Error("sub-secret"), {name: "NoSuchKey", $metadata: {httpStatusCode: 404}})':
+                "NoSuchKey (HTTP 404)",
+            'Object.assign(new Error("x"), {code: "sub-secret/eeg"})': "Error",
+            '"sub-secret"': "Error",
+            "null": "Error",
+        }
+        for expression, label in cases.items():
+            with self.subTest(expression):
+                proc = subprocess.run(
+                    ["node", "-e", f"{function}\nprocess.stdout.write(errorLabel({expression}))"],
+                    capture_output=True, text=True, timeout=30, check=True,
+                )
+                self.assertEqual(proc.stdout, label)
+        syntax = subprocess.run(["node", "--check", "-"], input=code, capture_output=True, text=True, check=False)
+        self.assertEqual(syntax.returncode, 0, syntax.stderr)
+
+    def test_no_step_prints_a_generated_file(self):
+        for name in USERS:
+            text = code_of((WORKFLOWS / f"{name}.yml").read_text())
+            for pattern in (r"(cat|head|tail)\b[^\n]*(records|manifest|summary)\.json", r"err\.message", r"absolute_path"):
+                with self.subTest(name, pattern=pattern):
+                    self.assertNotRegex(text, pattern)
+
+    def test_the_duration_step_shows_counts_only(self):
+        """The step's own shell, with a `python` that says what patch_duration.py can say."""
+        step, = [s for s in load("generate-records")["jobs"]["records"]["steps"] if s.get("id") == "patch-durations"]
+        script = step["run"].replace("${{ steps.install-biosigio.outcome }}", "success")
+        script = script.replace("wc -c < /tmp/out/records.json", "echo 1234")
+        summary = "[patch_duration] dataset=nm000200 version=1.2.0 gaps=3 filled=1 still_null=2"
+        for code in (0, 7):
+            with self.subTest(exit=code), tempfile.TemporaryDirectory() as tmp:
+                python = Path(tmp) / "python"
+                python.write_text(
+                    "#!/bin/sh\necho 'reading sub-secret_eeg.edf'\n"
+                    "echo '::warning::[patch_duration] sub-secret_eeg.edf: biosigIO read failed' >&2\n"
+                    f"echo '{summary}'\nexit {code}\n"
+                )
+                python.chmod(0o755)
+                proc = subprocess.run(
+                    ["bash", "-c", script],
+                    env={"PATH": f"{tmp}:{os.environ['PATH']}", "RUNNER_TEMP": tmp, "DATASET_ID": ID,
+                         "VERSION": "1.2.0", "STORAGE_ROOT": f"{ID}/"},
+                    capture_output=True, text=True, timeout=30, check=False,
+                )
+                self.assertEqual(proc.returncode, code, proc.stderr)
+                self.assertIn(summary, proc.stdout)
+                self.assertIn("gave 1 warning(s)", proc.stdout)
+                self.assertNotIn("secret", proc.stdout + proc.stderr)
+
+    def test_a_crash_is_reported_without_its_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "crash.py"
+            script.write_text(
+                f"import sys\nsys.path.insert(0, {str(HERE)!r})\nimport public_log\n"
+                "def reads():\n    open('/nonexistent/sub-secret_eeg.json')\n"
+                "sys.exit(public_log.run(reads, 'crash'))\n"
+            )
+            proc = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("[crash] FileNotFoundError in reads, line 5", proc.stderr)
+        self.assertNotIn("secret", proc.stdout + proc.stderr)
+        for name in ("emit_manifest", "emit_records"):
+            self.assertIn(f'public_log.run(main, "{name}")', (HERE / f"{name}.py").read_text())
 
 
 class ManifestUrlTest(unittest.TestCase):
