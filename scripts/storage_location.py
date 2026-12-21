@@ -14,6 +14,10 @@ holds the token. `write` also refuses a dataset that is being promoted: its obje
 are being copied and verified, so a write to either root could be lost. A reader
 gets the source root, which is complete until the promotion ends.
 
+`write` checks once, when it runs. It says nothing about a promotion that starts
+later, while the job is still working: the promotion itself has to handle a write
+that lands after its copy (nemarOrg/nemar-cli#3318, phase 4).
+
 Prints `root=<root>` to GITHUB_OUTPUT when that is set. The log is public: the
 token and the response body are never printed.
 
@@ -35,9 +39,12 @@ import urllib.error
 import urllib.request
 
 DEFAULT_API_BASE = "https://api.nemar.org"
-ATTEMPTS = 3
-RETRY_SECONDS = 10.0
-TIMEOUT_SECONDS = 30
+# Six attempts over 3 minutes 10 seconds, long enough to outlast a deploy or a rate limit.
+# With every attempt timing out it is under 5 minutes, which fits the shortest budget
+# around it: the screen's 35-minute deadline inside a 45-minute job.
+WAIT_SECONDS = (10, 20, 40, 60, 60)
+TIMEOUT_SECONDS = 15
+RETRIED_CLIENT_ERRORS = (408, 429)
 MAX_BODY_BYTES = 65536
 DATASET_ID_RE = re.compile(r"[a-z]{2}[0-9]{6}")
 
@@ -76,16 +83,16 @@ def _get(url: str, token: str) -> tuple[int, bytes]:
         return 0, b""
 
 
-def storage_root(dataset_id: str, mode: str, token: str, api_base: str, retry_seconds: float) -> tuple[str, str]:
+def storage_root(dataset_id: str, mode: str, token: str, api_base: str, wait_scale: float) -> tuple[str, str]:
     """(location, root) from NEMAR, or LookupRefused."""
     status, body = 0, b""
-    for attempt in range(1, ATTEMPTS + 1):
+    for attempt, wait in enumerate((*WAIT_SECONDS, None), start=1):
         status, body = _get(f"{api_base}/webhooks/storage-location/{dataset_id}", token)
         print(f"storage-location attempt {attempt}: HTTP {status}", flush=True)
-        if status != 0 and status < 500:
+        if status != 0 and status < 500 and status not in RETRIED_CLIENT_ERRORS:
             break
-        if attempt < ATTEMPTS:
-            time.sleep(retry_seconds)
+        if wait is not None:
+            time.sleep(wait * wait_scale)
     if status != 200:
         raise LookupRefused(f"NEMAR did not say where {dataset_id} is stored (HTTP {status})")
 
@@ -106,7 +113,7 @@ def storage_root(dataset_id: str, mode: str, token: str, api_base: str, retry_se
     if mode == "write" and location == "promoting":
         raise LookupRefused(
             f"{dataset_id} is being promoted to public storage, and a write now could be lost; "
-            "re-run this workflow when the promotion has ended"
+            "start the job again when the promotion has ended"
         )
     return location, root
 
@@ -124,10 +131,11 @@ def main(argv: list[str]) -> int:
         print("::error::NEMAR_WEBHOOK_TOKEN is missing or malformed", file=sys.stderr)
         return 2
     api_base = os.environ.get("NEMAR_API_BASE") or DEFAULT_API_BASE
-    retry_seconds = float(os.environ.get("STORAGE_LOCATION_RETRY_SECONDS") or RETRY_SECONDS)
+    # The tests shrink the waits; no workflow sets this.
+    wait_scale = float(os.environ.get("STORAGE_LOCATION_WAIT_SCALE") or 1)
 
     try:
-        location, root = storage_root(dataset_id, argv[0], token, api_base, retry_seconds)
+        location, root = storage_root(dataset_id, argv[0], token, api_base, wait_scale)
     except LookupRefused as refusal:
         print(f"::error::{refusal}. Nothing was read from or written to S3.", file=sys.stderr)
         return 1
