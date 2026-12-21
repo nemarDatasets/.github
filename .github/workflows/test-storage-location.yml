@@ -1,0 +1,32 @@
+name: Test storage location lookup
+
+# scripts/storage_location.py against a local HTTP stand-in, and how the
+# workflows that touch a dataset's storage use its answer.
+
+on:
+  pull_request:
+    paths:
+      - "scripts/**"
+      - ".github/workflows/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-storage-location-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  python-unit-test:
+    name: Python unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install PyYAML
+        run: python -m pip install --quiet pyyaml
+      - name: Run scripts tests
+        run: python scripts/test_storage_location.py
