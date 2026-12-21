@@ -491,5 +491,19 @@ class ModalityConfigUnitTests(unittest.TestCase):
             )
 
 
+class SkippedRecordingLogTest(unittest.TestCase):
+    def test_a_skipped_recording_is_counted_and_not_named(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, out = Path(tmp) / "repo", Path(tmp) / "out"
+            setup_repo(repo)
+            (repo / "sub-01" / "eeg" / "sub-01_secretname.edf").write_bytes(b"EDFSTUB")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "Add a recording without a known suffix")
+            git(repo, "tag", "-a", "v1.3.0", "-m", "Dataset release")
+            proc = run_emit(repo, out, version="1.3.0")
+        self.assertIn("skipped 1 recording(s)", proc.stderr)
+        self.assertNotIn("secretname", proc.stdout + proc.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

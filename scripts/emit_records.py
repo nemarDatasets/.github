@@ -279,7 +279,7 @@ def build_record(
 ) -> dict | None:
     """Assemble one neuroschema v0.8.1 `record` doc for a primary file.
 
-    Returns None (with a ::warning::) when the BIDS suffix is not a known
+    Returns None (build_records counts them) when the BIDS suffix is not a known
     modality, since `modality` is a REQUIRED field and we will not emit an
     invalid record.
     """
@@ -287,12 +287,6 @@ def build_record(
     suffix = suffix_of(stem)
     modality = MODALITY.get(suffix)
     if modality is None:
-        print(
-            f"::warning::[emit_records] skipping {relpath}: unknown BIDS suffix "
-            f"{suffix!r} has no modality mapping (modality is required)",
-            file=sys.stderr,
-            flush=True,
-        )
         return None
 
     raw_ents = _bids_entities(stem)
@@ -418,6 +412,15 @@ def build_records(*, dataset_id: str, version: str, repo_dir: str) -> list[dict]
         )
         if rec is not None:
             records.append(rec)
+    # A count, not the paths: the log is public and the dataset may not be.
+    skipped = len(primaries) - len(records)
+    if skipped:
+        print(
+            f"::warning::[emit_records] skipped {skipped} recording(s) whose BIDS suffix has no "
+            "modality mapping (modality is required)",
+            file=sys.stderr,
+            flush=True,
+        )
     return records
 
 
@@ -468,4 +471,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    import public_log
+
+    sys.exit(public_log.run(main, "emit_records"))

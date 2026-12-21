@@ -20,6 +20,7 @@ import io
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -887,6 +888,7 @@ class ReadmeBinaryTruncatedTests(unittest.TestCase):
         # Structured stderr line so ops can grep for it post-publish.
         self.assertIn("readme_truncated", self.proc.stderr)
         self.assertIn("reason=non_utf8", self.proc.stderr)
+        self.assertNotIn("sha256=", self.proc.stderr)
 
 
 class ReadmeCatFileFailureTests(unittest.TestCase):
@@ -1126,30 +1128,49 @@ class AnnexDigestLengthUnitTests(unittest.TestCase):
                         self.assertEqual(len(digest), length, key)
                         self.assertEqual(self.em.extract_checksum_from_key(key), digest)
 
-    def _capture_short(self, keys):
-        self.em.short_digest_count = 0
+    def _capture(self, keys):
+        self.em.odd_key_counts.clear()
+        self.addCleanup(self.em.odd_key_counts.clear)
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
+            for key in keys:
+                self.em.extract_size_from_key(key)
+                self.em.extract_algo_from_key(key)
             digests = [self.em.extract_checksum_from_key(k) for k in keys]
-            self.em.report_short_digests()
-        self.em.short_digest_count = 0
+            self.em.report_odd_keys()
         return digests, err.getvalue().splitlines()
 
-    def test_one_short_digest_warns_and_is_carried_as_found(self):
-        digests, lines = self._capture_short([ANNEX_KEY])
+    def test_short_digests_are_carried_as_found_and_counted_in_one_line(self):
+        digests, lines = self._capture([ANNEX_KEY])
         self.assertEqual(digests, ["abcdef0123456789"])
-        self.assertTrue(any("carried as found" in ln for ln in lines), lines)
-
-    def test_short_digest_warnings_are_bounded_with_one_summary(self):
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("1 annex key(s) with a digest shorter", lines[0])
         keys = [f"SHA256E-s1--{i:08x}.dat" for i in range(50)]
-        digests, lines = self._capture_short(keys)
+        digests, lines = self._capture(keys)
         self.assertEqual(digests, [f"{i:08x}" for i in range(50)])
-        self.assertEqual(sum("carried as found" in ln for ln in lines), 20, lines)
-        summary = [ln for ln in lines if "had a digest shorter" in ln]
-        self.assertEqual(len(summary), 1, lines)
-        self.assertIn("50 annex keys", summary[0])
-        self.assertIn("first 20 shown", summary[0])
-        self.assertEqual(len(lines), 21)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("50 annex key(s) with a digest shorter", lines[0])
+
+    def test_an_odd_key_is_counted_and_never_printed(self):
+        _digests, lines = self._capture(["odd-secretname.edf", "SHA256E-s9--secretname.edf"])
+        self.assertEqual(len(lines), 3, lines)
+        self.assertNotIn("secretname", "\n".join(lines))
+
+    def test_a_failed_canary_names_no_path(self):
+        """A real refused connection: no server listens on the port."""
+        files = {"secretname.json": {"key": "git:abc"}, "other_secretname.tsv": {"key": "git:def"}}
+        with socket.socket() as held:
+            held.bind(("127.0.0.1", 0))  # bound and not listening, so a connection is refused
+            base = self.em.RAW_GITHUB_BASE
+            self.em.RAW_GITHUB_BASE = f"http://127.0.0.1:{held.getsockname()[1]}"
+            self.addCleanup(setattr, self.em, "RAW_GITHUB_BASE", base)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), self.assertRaises(RuntimeError) as caught:
+                self.em.verify_canaries(dataset_id="nm099999", version="1.0.0", files=files)
+        text = err.getvalue() + str(caught.exception)
+        self.assertIn("2/2", text)
+        self.assertIn("2 with HTTP 0", text)
+        self.assertNotIn("secretname", text)
 
     def test_the_vectors_cover_every_backend_length(self):
         self.assertEqual(
