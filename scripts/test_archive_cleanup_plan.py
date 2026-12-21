@@ -32,7 +32,7 @@ HERE = Path(__file__).resolve().parent
 SCRIPT = HERE / "archive-cleanup-plan.sh"
 
 
-def run_plan(dataset_id: str, version: str, listing: dict) -> subprocess.CompletedProcess:
+def run_plan(dataset_id: str, version: str, listing: dict, root: str | None = None) -> subprocess.CompletedProcess:
     """Invoke `archive-cleanup-plan.sh plan <listing>` against a real
     subprocess, with the listing dict written to a real temp file."""
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
@@ -40,6 +40,7 @@ def run_plan(dataset_id: str, version: str, listing: dict) -> subprocess.Complet
         listing_path = f.name
     try:
         env = {"DATASET_ID": dataset_id, "VERSION": version, "PATH": "/usr/bin:/bin:/usr/local/bin"}
+        env["STORAGE_ROOT"] = f"{dataset_id}/" if root is None else root
         return subprocess.run(
             ["bash", str(SCRIPT), "plan", listing_path],
             env=env,
@@ -60,6 +61,39 @@ def deleted_keys(proc: subprocess.CompletedProcess) -> list[tuple[str, str]]:
 
 def entry(key: str, version_id: str, is_latest: bool, last_modified: str = "2026-01-01T00:00:00.000Z") -> dict:
     return {"Key": key, "VersionId": version_id, "IsLatest": is_latest, "LastModified": last_modified}
+
+
+class StorageRootTests(unittest.TestCase):
+    """The plan is made under the root the storage lookup gave, and no other."""
+
+    @staticmethod
+    def listing(root: str) -> dict:
+        return {
+            "Versions": [
+                entry(f"{root}archives/nm000200_v1.1.0.zip", "V-current", True),
+                entry(f"{root}archives/nm000200_v1.0.0.zip", "V-old", True),
+            ]
+        }
+
+    def test_a_staged_dataset_is_cleaned_under_its_own_root(self):
+        root = "prepublish/nm000200/"
+        proc = run_plan("nm000200", "1.1.0", self.listing(root), root)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(deleted_keys(proc), [(f"{root}archives/nm000200_v1.0.0.zip", "V-old")])
+
+    def test_the_other_root_is_out_of_scope(self):
+        for listed, root in (("nm000200/", "prepublish/nm000200/"), ("prepublish/nm000200/", "nm000200/")):
+            with self.subTest(root):
+                proc = run_plan("nm000200", "1.1.0", self.listing(listed), root)
+                self.assertEqual(proc.returncode, 1)
+                self.assertEqual(proc.stdout, "")
+
+    def test_a_missing_or_foreign_root_deletes_nothing(self):
+        for root in ("", "/", "nm000200", "prepublish/", "nm000201/", "prepublish/nm000201/"):
+            with self.subTest(root):
+                proc = run_plan("nm000200", "1.1.0", self.listing(root), root)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(proc.stdout, "")
 
 
 class OutOfOrderCompletionTests(unittest.TestCase):

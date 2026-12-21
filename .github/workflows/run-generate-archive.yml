@@ -17,8 +17,10 @@ name: Run Generate Archive
 #
 # Behavior is functionally identical to the legacy template — stream
 # annex content directly from S3 into a zip and upload to
-# `nemar/<dataset_id>/archives/v<X.Y.Z>.zip` via multipart upload, so
-# disk usage stays constant regardless of dataset size.
+# `nemar/<root>archives/<dataset_id>_v<X.Y.Z>.zip` via multipart upload, so
+# disk usage stays constant regardless of dataset size. <root> is
+# `<dataset_id>/`, or `prepublish/<dataset_id>/` for a dataset that is not
+# published yet; scripts/storage_location.py asks NEMAR which.
 
 on:
   repository_dispatch:
@@ -336,10 +338,19 @@ jobs:
       # checkout's `git clean -ffdx` -- recursive from the root -- remove
       # this subdirectory as untracked before the cleanup step below ever
       # reads scripts/archive-cleanup-plan.sh from it.
-      - name: Checkout .github (for scripts/archive-cleanup-plan.sh)
+      - name: Checkout .github (for storage_location.py and archive-cleanup-plan.sh)
         uses: actions/checkout@v4
         with:
           path: nemar-dotgithub
+
+      # Where the dataset is stored, asked now and never assumed (nemarOrg/nemar-cli
+      # ADR 0194). The job stops here without an answer, and while the
+      # dataset is being promoted.
+      - name: Ask NEMAR where the dataset is stored
+        id: storage-location
+        env:
+          NEMAR_WEBHOOK_TOKEN: ${{ secrets.NEMAR_WEBHOOK_TOKEN }}
+        run: python3 -I -S nemar-dotgithub/scripts/storage_location.py write
 
       - uses: actions/setup-node@v4
         with:
@@ -378,6 +389,9 @@ jobs:
 
           var DATASET_ID = process.env.DATASET_ID;
           var VERSION = process.env.VERSION;
+          // "<id>/" or "prepublish/<id>/", from the storage lookup.
+          var STORAGE_ROOT = process.env.STORAGE_ROOT;
+          if (!STORAGE_ROOT) throw new Error("STORAGE_ROOT is not set");
           var BUCKET = "nemar";
           var REGION = process.env.AWS_DEFAULT_REGION || "us-east-2";
 
@@ -549,7 +563,7 @@ jobs:
             // "v<version>.zip". Must match archiveKey() in
             // nemarOrg/nemar-cli backend/src/services/s3.ts exactly -- that
             // is what readers look for first.
-            var s3Key = DATASET_ID + "/archives/" + DATASET_ID + "_v" + VERSION + ".zip";
+            var s3Key = STORAGE_ROOT + "archives/" + DATASET_ID + "_v" + VERSION + ".zip";
 
             var upload = new Upload({
               client: s3,
@@ -639,7 +653,7 @@ jobs:
                 // 404 on a prefetched file is an ordinary, expected outcome. The
                 // error is carried as a value and rethrown in file order below,
                 // so classification and ordering are unchanged.
-                item.p = getAnnexObject(s3, DATASET_ID + "/objects/" + annexKey).then(
+                item.p = getAnnexObject(s3, STORAGE_ROOT + "objects/" + annexKey).then(
                   function (resp) {
                     return { resp: resp };
                   },
@@ -777,9 +791,11 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: us-east-2
+          STORAGE_ROOT: ${{ steps.storage-location.outputs.root }}
           NODE_PATH: /tmp/archive-deps/node_modules
         run: |
           set -euo pipefail
+          : "${STORAGE_ROOT:?the storage lookup gave no root}"
           # Idempotency guard (#670): skip the expensive re-download/re-zip/
           # re-upload if the archive already exists (a duplicate or manual
           # re-dispatch would otherwise rebuild it and could clobber the object
@@ -793,7 +809,7 @@ jobs:
           # exists solely on the read side (nemarOrg/nemar-cli
           # services/s3.ts resolveArchiveKey) during the rename sweep's
           # transition window.
-          KEY="${DATASET_ID}/archives/${DATASET_ID}_v${VERSION}.zip"
+          KEY="${STORAGE_ROOT}archives/${DATASET_ID}_v${VERSION}.zip"
           if [ "$FORCE" = "true" ]; then
             echo "force=true -- rebuilding archive regardless of existing object."
           else
@@ -854,9 +870,11 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: us-east-2
+          STORAGE_ROOT: ${{ steps.storage-location.outputs.root }}
         run: |
           set -euo pipefail
-          KEY="${DATASET_ID}/archives/${DATASET_ID}_v${VERSION}.zip"
+          : "${STORAGE_ROOT:?the storage lookup gave no root}"
+          KEY="${STORAGE_ROOT}archives/${DATASET_ID}_v${VERSION}.zip"
           set +e
           TAG_OUT=$(aws s3api put-object-tagging --bucket nemar --key "$KEY" \
             --tagging '{"TagSet":[{"Key":"nemar-kind","Value":"archive"}]}' 2>&1)
@@ -880,15 +898,17 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: us-east-2
+          STORAGE_ROOT: ${{ steps.storage-location.outputs.root }}
           CALLBACK_TOKEN: ${{ secrets.NEMAR_WEBHOOK_TOKEN }}
           CALLBACK_URL: ${{ github.event.client_payload.callback_url || inputs.callback_url || 'https://api.nemar.org/webhooks/archive-ready' }}
         run: |
           set -euo pipefail
+          : "${STORAGE_ROOT:?the storage lookup gave no root}"
           if [ -z "$CALLBACK_URL" ]; then
             echo "No callback URL configured; skipping callback POST"
             exit 0
           fi
-          KEY="${DATASET_ID}/archives/${DATASET_ID}_v${VERSION}.zip"
+          KEY="${STORAGE_ROOT}archives/${DATASET_ID}_v${VERSION}.zip"
           # The zip is present (just uploaded, or already existed on the
           # idempotent skip path). Read its size for datasets.archive_size; a
           # HEAD failure just omits the size (the Worker tolerates a null size).
@@ -1011,10 +1031,12 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: us-east-2
+          STORAGE_ROOT: ${{ steps.storage-location.outputs.root }}
         run: |
           set -euo pipefail
+          : "${STORAGE_ROOT:?the storage lookup gave no root}"
           PLAN_SCRIPT="${GITHUB_WORKSPACE}/nemar-dotgithub/scripts/archive-cleanup-plan.sh"
-          PREFIX="${DATASET_ID}/archives/"
+          PREFIX="${STORAGE_ROOT}archives/"
           NEW_NAME="${DATASET_ID}_v${VERSION}.zip"
           echo "Cleaning up ${PREFIX} for dispatched version ${VERSION} (keeping only the current ${NEW_NAME})"
 
