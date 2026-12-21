@@ -21,6 +21,9 @@ name: Run Generate Archive
 # disk usage stays constant regardless of dataset size. <root> is
 # `<dataset_id>/`, or `prepublish/<dataset_id>/` for a dataset that is not
 # published yet; scripts/storage_location.py asks NEMAR which.
+#
+# THE LOG IS PUBLIC and the dataset may not be: print counts and sizes, never a
+# path, an annex key or file content.
 
 on:
   repository_dispatch:
@@ -395,6 +398,15 @@ jobs:
           var BUCKET = "nemar";
           var REGION = process.env.AWS_DEFAULT_REGION || "us-east-2";
 
+          // This log is public and the dataset may not be. An error's message can hold
+          // a path or an annex key, so only its code or name and its HTTP status are shown.
+          function errorLabel(err) {
+            var label = String((err && (err.code || err.name)) || "Error");
+            if (!/^[A-Za-z][A-Za-z0-9_]{0,60}$/.test(label)) label = "Error";
+            var status = err && err.$metadata && err.$metadata.httpStatusCode;
+            return typeof status === "number" ? label + " (HTTP " + status + ")" : label;
+          }
+
           function resolveAnnexKey(filePath) {
             try {
               var stat = fs.lstatSync(filePath);
@@ -410,7 +422,7 @@ jobs:
                 if (m3) return m3[1];
               }
             } catch (e) {
-              console.warn("  resolveAnnexKey failed for " + filePath + ": " + e.message);
+              console.warn("  resolveAnnexKey failed for one file: " + errorLabel(e));
             }
             return null;
           }
@@ -502,6 +514,7 @@ jobs:
           // content is not what was asked for and no rebuild will change that.
           function hollowObjectError(key, expected, actual) {
             var e = new Error("object is " + actual + " bytes; key declares " + expected);
+            e.name = "HollowObject";
             e.nemarAbsent = true;
             return e;
           }
@@ -544,14 +557,14 @@ jobs:
             archive.pipe(passThrough);
 
             archive.on("warning", function (err) {
-              console.warn("Archive warning:", err.message);
+              console.warn("Archive warning:", errorLabel(err));
             });
             archive.on("error", function (err) {
-              console.error("Archive error:", err.message);
+              console.error("Archive error:", errorLabel(err));
               process.exitCode = 1;
             });
             passThrough.on("error", function (err) {
-              console.error("Stream error:", err.message);
+              console.error("Stream error:", errorLabel(err));
               process.exitCode = 1;
             });
 
@@ -586,7 +599,7 @@ jobs:
             });
 
             var uploadDone = upload.done().catch(function (err) {
-              console.error("S3 Upload error:", err.message);
+              console.error("S3 Upload error:", errorLabel(err));
               process.exitCode = 1;
               throw err;
             });
@@ -594,6 +607,7 @@ jobs:
             var files = walkDir(".");
             console.log("Found " + files.length + " files");
 
+            var skipReasons = {};
             var annexed = 0;
             var regular = 0;
             // Content this build cannot obtain and no rebuild ever will. Two
@@ -706,20 +720,20 @@ jobs:
                 else regular++;
               } catch (err) {
                 var isAbsent = isAbsentError(err);
-                var skipped = absent + unreadable;
                 if (isAbsent) absent++;
                 else unreadable++;
-                if (skipped < 10) {
-                  console.warn("  Skipping " + rel + " (" + (isAbsent ? "absent" : "unreadable") + "): " + err.message);
-                } else if (skipped === 10) {
-                  console.warn("  (suppressing further skip warnings)");
-                }
+                var reason = (isAbsent ? "absent" : "unreadable") + ", " + errorLabel(err);
+                skipReasons[reason] = (skipReasons[reason] || 0) + 1;
               }
 
               if ((annexed + regular + absent + unreadable) % 100 === 0) {
                 console.log("  Progress: " + (annexed + regular + absent + unreadable) + "/" + files.length);
               }
             }
+
+            Object.keys(skipReasons).forEach(function (reason) {
+              console.warn("  Skipped " + skipReasons[reason] + " file(s): " + reason);
+            });
 
             await archive.finalize();
             await uploadDone;
@@ -776,12 +790,12 @@ jobs:
           }
 
           process.on("unhandledRejection", function (err) {
-            console.error("Unhandled rejection:", err);
+            console.error("Unhandled rejection:", errorLabel(err));
             process.exitCode = 1;
           });
 
           main().catch(function (err) {
-            console.error("Fatal:", err);
+            console.error("Fatal:", errorLabel(err));
             process.exitCode = 1;
           });
           ARCHIVE_SCRIPT

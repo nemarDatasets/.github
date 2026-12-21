@@ -25,6 +25,17 @@ name: Generate Manifest
 # On success the workflow POSTs the callback contract documented in
 # nemarOrg/nemar-cli :: .context/epic_central_manifest_state.md. On failure
 # it best-effort POSTs to /webhooks/manifest-failed.
+#
+# After a failure (a refusal during a promotion included), do NOT re-run this
+# workflow for a version that is being published: its manifest_jobs row is `failed`
+# by then, and /webhooks/manifest-ready accepts only a `dispatched` one. Run
+# run-version-doi.yml again for the same dataset and tag: it makes a new row and
+# dispatches this workflow, and the DOI mint is idempotent. That route refuses an
+# anonymous deposit. For a version that is already published,
+# POST /admin/manifest/dispatch rebuilds the files without a callback.
+#
+# THE LOG IS PUBLIC and the dataset may not be: print counts and sizes, never a
+# path, an annex key or file content.
 
 on:
   repository_dispatch:
