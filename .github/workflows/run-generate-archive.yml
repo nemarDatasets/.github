@@ -800,7 +800,19 @@ jobs:
             process.exit(1);
           });
 
-          main().catch(function (err) {
+          // A body that S3 cuts short settles nothing: Node then runs out of work
+          // and would exit 0 with no archive written.
+          var finished = false;
+          process.on("exit", function (code) {
+            if (!finished && code === 0) {
+              console.error("::error::The archive build ended before it finished");
+              process.exitCode = 1;
+            }
+          });
+
+          main().then(function () {
+            finished = true;
+          }).catch(function (err) {
             console.error("Fatal:", reason(err));
             process.exitCode = 1;
           });

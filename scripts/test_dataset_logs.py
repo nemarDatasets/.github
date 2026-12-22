@@ -42,12 +42,19 @@ def step(workflow: str, name: str) -> str:
 
 
 class Bucket(BaseHTTPRequestHandler):
-    """Holds one short object; every other key is absent. Accepts uploads."""
+    """Holds one short object and one it stops sending; other keys are absent. Accepts uploads."""
 
     def log_message(self, *_):
         pass
 
     def do_GET(self):
+        if "MD5E-s50000--" in self.path:
+            self.send_response(200)
+            self.send_header("Content-Length", "50000")
+            self.end_headers()
+            self.wfile.write(b"x" * 1000)
+            self.close_connection = True
+            return
         found = "MD5E-s5--" in self.path
         body = b"abc" if found else b"<Error><Code>NoSuchKey</Code><Message>x</Message></Error>"
         self.send_response(200 if found else 404)
@@ -224,10 +231,38 @@ class DatasetLogTest(unittest.TestCase):
             self.assertIn("Could not read a dataset file: EISDIR", log)
         for path in self.work.glob(f"{SECRET}*"):
             path.unlink()
+        key = "MD5E-s50000--cc.dat"
+        (self.work / SECRET).symlink_to(f".git/annex/objects/{key}/{key}")
+        with self.subTest("a body that S3 cuts short"):
+            log = self.run_shell(run, code=1, **env)
+            self.assertNotIn(SECRET, log)
+            self.assertIn("::error::The archive build ended before it finished", log)
+        (self.work / SECRET).unlink()
         with self.subTest("a good archive"):
             self.assertIn("Archive complete: 0 annexed + 1 regular", self.run_shell(run, **env))
 
-    def test_manifest_and_records_warnings_name_no_file(self):
+    def test_records_steps_print_no_record(self):
+        # Stands in for both scripts: records on disk, a file name on stderr.
+        self.program("python", f"#!/bin/sh\nmkdir -p {self.tmp}/out\n"
+                     f"echo '{SECRET}' > {self.tmp}/out/records.json\n"
+                     f"case \"$1\" in *patch_duration.py) echo '{SECRET}' >&2;; esac\n")
+        log = self.run_shell(step("generate-records.yml", "Emit records.json"), VERSION="1.0.0")
+        patch = step("generate-records.yml", "Patch null durations via biosigIO (Tier-2, best-effort)")
+        log += self.run_shell(patch.replace('"expression"', '"success"'), VERSION="1.0.0")
+        self.assertNotIn(SECRET, log)
+        self.assertIn("Duration patch: 1 line(s) on stderr", log)
+
+    def test_a_skipped_record_names_no_file(self):
+        log = self.run_shell(
+            f"{sys.executable} -c 'import emit_records, inspect\n"
+            "f = emit_records.build_record\n"
+            "args = {n: {} for n in inspect.signature(f).parameters}\n"
+            f"args[\"relpath\"] = \"sub-1/eeg/sub-1_{SECRET}.edf\"\n"
+            "print(f(**args))'", PYTHONPATH=str(Path(__file__).resolve().parent))
+        self.assertNotIn(SECRET, log)
+        self.assertIn("skipping a file", log)
+
+    def test_manifest_warnings_name_no_file(self):
         scripts = Path(__file__).resolve().parent
         log = self.run_shell(
             f"{sys.executable} -c 'import emit_manifest as m\n"

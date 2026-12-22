@@ -7,6 +7,7 @@ on:
       - "scripts/test_dataset_commit_workflows.py"
       - "scripts/test_dataset_logs.py"
       - "scripts/emit_manifest.py"
+      - "scripts/emit_records.py"
       - "scripts/test_enrichment_logs.py"
       - "scripts/test_run_pr_merge.py"
 
