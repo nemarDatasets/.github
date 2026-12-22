@@ -130,20 +130,34 @@ jobs:
             -f head_sha="$HEAD_SHA" \
             -f status=in_progress \
             -f "output[title]=BIDS validation in progress$PR_HINT" \
-            -f "output[summary]=Running deno BIDS validator on $HEAD_SHA. See [run logs]($DETAILS_URL) for live output." \
+            -f "output[summary]=Running deno BIDS validator on $HEAD_SHA. See [run logs]($DETAILS_URL) for progress." \
             --jq '.id')
           echo "check_id=$CHECK_ID" >> "$GITHUB_OUTPUT"
           echo "Created check-run $CHECK_ID for $DATASET_ID@$HEAD_SHA"
 
       - name: Checkout target dataset repo at head_sha
-        uses: actions/checkout@v4
-        with:
-          repository: nemarDatasets/${{ env.DATASET_ID }}
-          ref: ${{ env.HEAD_SHA }}
-          token: ${{ steps.app-token.outputs.token }}
-          # The token is used for this fetch only and is not left in the checkout's
-          # git config; the git-annex fetch below passes it per command instead.
-          persist-credentials: false
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          # Not actions/checkout: it prints the commit subject, and this log is public.
+          # The token goes in through git's env config, not argv, and is not stored.
+          AUTH="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git init --quiet --initial-branch=main .
+          git remote add origin "https://github.com/nemarDatasets/${DATASET_ID}.git"
+          for attempt in 1 2 3; do
+            if GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraheader GIT_CONFIG_VALUE_0="$AUTH" \
+                 git fetch --quiet --no-tags --depth 1 origin "$HEAD_SHA"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::Could not fetch the dataset repository"
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
+          git checkout --quiet --detach FETCH_HEAD
+          echo "Checked out $(git rev-parse HEAD)"
 
       - name: Setup Deno
         uses: denoland/setup-deno@v2
@@ -186,7 +200,7 @@ jobs:
           # `args`, the one declaration its CLI reads (nemarOrg/nemar-cli#3100). nemar-cli's drift
           # test (nightly) catches a difference between this line and that declaration.
           deno run -A "jsr:@bids/validator@${VALIDATOR_VERSION}" . --json --ignoreWarnings --max-rows -1 > .nemar/validation.json || true
-          cat .nemar/validation.json
+          # This log is public, so the report is not printed; the step below gives counts.
 
       - name: Collect git-annex pointer files
         run: |
@@ -354,10 +368,10 @@ jobs:
                     "| `\(.location // "-")` | `\(.code)\(if .subCode then " / " + .subCode else "" end)` | \((.issueMessage // "") | gsub("[\n|]"; " ") | .[0:140]) |"
                   ) | join("\n"))
                 + "\n\n</details>"
-                + (if $n > 50 then "\n\n_...and \($n - 50) more error(s) not shown; full report in the linked central run._" else "" end)
+                + (if $n > 50 then "\n\n_...and \($n - 50) more error(s) not shown; run `nemar dataset validate` on your copy for the full list._" else "" end)
             ' "$ANNEX_DIR/errors-classified.json" > /tmp/error-details.md || true
-            # Also echo the raw error objects to the central run log.
-            jq '[.[] | select(.annexClass != "skipped")][]' "$ANNEX_DIR/errors-classified.json"
+            # The public log gets the codes and counts; the files are on the check-run.
+            jq -r '[.[] | select(.annexClass != "skipped") | .code] | group_by(.)[] | "\(.[0]) x \(length)"' "$ANNEX_DIR/errors-classified.json"
             exit 0
           fi
           echo "outcome=success" >> "$GITHUB_OUTPUT"

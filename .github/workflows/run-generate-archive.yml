@@ -318,14 +318,28 @@ jobs:
           repositories: ${{ env.DATASET_ID }}
 
       - name: Checkout target dataset repo at version tag
-        uses: actions/checkout@v4
-        with:
-          repository: nemarDatasets/${{ env.DATASET_ID }}
-          ref: v${{ env.VERSION }}
-          token: ${{ steps.app-token.outputs.token }}
-          # The token is used for this fetch only; nothing later runs git, so it is
-          # not left in the checkout's git config for the steps that read the dataset.
-          persist-credentials: false
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          # Not actions/checkout: it prints the commit subject, and this log is public.
+          # The token goes in through git's env config, not argv, and is not stored.
+          AUTH="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git init --quiet --initial-branch=main .
+          git remote add origin "https://github.com/nemarDatasets/${DATASET_ID}.git"
+          for attempt in 1 2 3; do
+            if GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraheader GIT_CONFIG_VALUE_0="$AUTH" \
+                 git fetch --quiet --no-tags --depth 1 origin "refs/tags/v$VERSION"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::Could not fetch the dataset repository"
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
+          git checkout --quiet --detach FETCH_HEAD
+          echo "Checked out $(git rev-parse HEAD)"
 
       # Runs AFTER the dataset checkout above, and into its own `path:`,
       # deliberately: that checkout targets the default workspace root with
@@ -396,7 +410,7 @@ jobs:
                 if (m3) return m3[1];
               }
             } catch (e) {
-              console.warn("  resolveAnnexKey failed for " + filePath + ": " + e.message);
+              console.warn("  resolveAnnexKey failed: " + (e.code || e.name)); // public log: no path
             }
             return null;
           }
@@ -696,7 +710,7 @@ jobs:
                 if (isAbsent) absent++;
                 else unreadable++;
                 if (skipped < 10) {
-                  console.warn("  Skipping " + rel + " (" + (isAbsent ? "absent" : "unreadable") + "): " + err.message);
+                  console.warn("  Skipping a file (" + (isAbsent ? "absent" : "unreadable") + "): " + (err.code || err.name)); // public log: no path
                 } else if (skipped === 10) {
                   console.warn("  (suppressing further skip warnings)");
                 }

@@ -5,6 +5,7 @@ on:
     paths:
       - ".github/workflows/**"
       - "scripts/test_dataset_commit_workflows.py"
+      - "scripts/test_dataset_logs.py"
       - "scripts/test_enrichment_logs.py"
       - "scripts/test_run_pr_merge.py"
 
@@ -33,3 +34,5 @@ jobs:
         run: python scripts/test_dataset_commit_workflows.py
       - name: Test that enrichment logs show no metadata
         run: python scripts/test_enrichment_logs.py
+      - name: Test that dataset logs show no content
+        run: python scripts/test_dataset_logs.py
