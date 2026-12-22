@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """The identifier screen must run a scanner that reads STORAGE_ROOT.
 
-RED ON PURPOSE until the pin moves, so that this change cannot merge before the
-nemar-cli release it needs. In its own file and CI job, so it hides no other failure.
+RED ON PURPOSE until the pin moves: it warns against a merge before the nemar-cli
+release this change needs. It cannot stop one, because main has no required checks;
+the draft state of the pull request is what holds it. The test has its own file and
+CI job, so it hides no other failure.
 
 Run:
     python scripts/test_scanner_pin.py    (needs PyYAML)
@@ -24,7 +26,8 @@ class ScannerPinTest(unittest.TestCase):
         ref = yaml.safe_load(WORKFLOW.read_text())["jobs"]["screen"]["env"]["NEMAR_CLI_REF"]
         self.assertNotIn(
             OLD_SCANNER, ref,
-            "RED ON PURPOSE, not a broken test: it blocks an early merge. This scanner ignores "
+            "RED ON PURPOSE, not a broken test: it warns against an early merge (the "
+            "draft state is what holds the pull request). This scanner ignores "
             "STORAGE_ROOT. When the nemar-cli release with nemarOrg/nemar-cli#3320 is live, move "
             "the NEMAR_CLI_REF default to that release's commit on main, and this test passes.",
         )
