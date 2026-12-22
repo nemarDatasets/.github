@@ -150,8 +150,17 @@ jobs:
             -d "{\"dataset_id\": \"$DATASET_ID\", \"force\": true, \"client_commits\": true, \"ref\": \"$TAG\"}") || HTTP_CODE=0
 
           echo "HTTP $HTTP_CODE"
-          cat /tmp/llm-enrich-refresh.json 2>/dev/null || true
-          echo
+          # The log is public and the body holds the dataset's metadata: only known
+          # words, flags and counts are shown, and a value of another shape shows as "?".
+          jq -r '
+            def word: if . == null then "-" elif type == "string" and test("^[a-z0-9_-]{1,40}$") then . else "?" end;
+            def flag: if type == "boolean" then tostring else "-" end;
+            def num: if type == "number" then tostring else "-" end;
+            def count: if type == "array" then length else 0 end;
+            "stage=\(.pipeline_stage | word) commit_mode=\(.commit_mode | word) skipped=\(.skipped | flag)",
+            "authors=\(.seeded_fields.authors | num) related_identifiers=\(.seeded_fields.related_identifiers | num) funding_references=\(.seeded_fields.funding_references | num) enriched_fields=\(.enriched_fields | count)",
+            "valid=\(.validation.valid | flag) blocking_issues=\(.validation.blocking_issues | count) warnings=\(.validation.warnings | count) pruned_dois=\(.pruned_dois | count) demoted_dois=\(.demoted_dois | count)"
+          ' /tmp/llm-enrich-refresh.json 2>/dev/null || echo "the response is not the expected JSON"
 
           if [ "$HTTP_CODE" -ge 400 ] || [ "$HTTP_CODE" = "0" ]; then
             echo "::warning::Pre-DOI enrichment refresh failed (HTTP $HTTP_CODE) - DOI mint will proceed with whatever metadata is already in D1"
@@ -163,9 +172,10 @@ jobs:
           # mirrors ENRICHMENT_SUBERROR_FIELDS in services/dataset-reindex.ts
           # and EnrichmentSuccessBody in services/enrich-dataset.ts.
           for field in commit_error doi_sync_error cache_error bidsignore_error metadata_columns_error issue_creation_error; do
-            err=$(jq -r --arg f "$field" '.[$f] // empty' /tmp/llm-enrich-refresh.json 2>/dev/null)
-            if [ -n "$err" ]; then
-              echo "::warning::Enrichment refresh reported $field: $err"
+            # The name only: the text is the raw error of GitHub, D1 or EZID, which can
+            # quote the metadata. The Worker logs it under [llm-enrich].
+            if jq -e --arg f "$field" '(.[$f] // "") != ""' /tmp/llm-enrich-refresh.json > /dev/null 2>&1; then
+              echo "::warning::Enrichment refresh reported $field"
             fi
           done
 
@@ -213,7 +223,12 @@ jobs:
             HTTP_CODE=$(echo "$RESPONSE" | tail -1)
             BODY=$(echo "$RESPONSE" | head -n -1)
             echo "enqueue attempt $attempt: HTTP $HTTP_CODE"
-            echo "Response: $BODY"
+            # Known words and flags only: the log is public, and an error text can quote metadata.
+            echo "$BODY" | jq -r '
+              def word: if . == null then "-" elif type == "string" and test("^[a-z0-9_-]{1,40}$") then . else "?" end;
+              def flag: if type == "boolean" then tostring else "-" end;
+              "status=\(.status | word) accepted=\(.accepted | flag) skipped=\(.skipped | flag) has_error=\((.error // "") != "")"
+            ' 2>/dev/null || echo "the response is not the expected JSON"
             if [ "$HTTP_CODE" -ge 200 ] && [ "$HTTP_CODE" -lt 300 ]; then
               break
             fi
@@ -229,7 +244,7 @@ jobs:
 
           # Server-side skip short-circuit (no concept DOI / non-semver).
           if echo "$BODY" | jq -e '.skipped == true' > /dev/null 2>&1; then
-            echo "Skipped: $(echo "$BODY" | jq -r '.reason // .error // "skipped by server"')"
+            echo "Skipped by NEMAR: no concept DOI, an anonymous deposit, or not a stable X.Y.Z version"
             exit 0
           fi
           if [ "$HTTP_CODE" -ge 400 ] || [ "$HTTP_CODE" -lt 200 ]; then
@@ -273,7 +288,10 @@ jobs:
                 exit 0
               fi
               if [ "$OUTCOME" = "fail" ]; then
-                echo "::error::Version DOI publish failed: $(echo "$SBODY" | jq -r '.error_message // "unknown error"')"
+                # The manifest job's own "failed at step: <step>" is fixed words. Any other
+                # text is a raw error; it stays on the manifest_jobs row.
+                WHY=$(echo "$SBODY" | jq -r '.error_message // "" | if type == "string" and test("^failed at step: [a-z0-9-]{1,40}$") then . else "the reason is on its manifest_jobs row" end')
+                echo "::error::Version DOI publish failed: $WHY"
                 exit 1
               fi
             else
