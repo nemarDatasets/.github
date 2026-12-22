@@ -322,25 +322,51 @@ jobs:
           owner: nemarDatasets
           repositories: ${{ env.DATASET_ID }}
 
-      - name: Checkout target dataset repo at version tag
-        uses: actions/checkout@v4
-        with:
-          repository: nemarDatasets/${{ env.DATASET_ID }}
-          ref: v${{ env.VERSION }}
-          token: ${{ steps.app-token.outputs.token }}
-          # The token is used for this fetch only; nothing later runs git, so it is
-          # not left in the checkout's git config for the steps that read the dataset.
-          persist-credentials: false
+      # By git, not actions/checkout: that prints the commit's subject, and this log
+      # is public. Same result: the workspace root, one commit deep, no LFS content,
+      # up to three tries. The token reaches git through GIT_ASKPASS, so it is in no
+      # argument, URL or git config. git's own messages can name a file, so they stay
+      # on the runner.
+      - name: Clone target dataset repo at version tag
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GIT_TERMINAL_PROMPT: "0"
+          GIT_LFS_SKIP_SMUDGE: "1"
+        run: |
+          set -euo pipefail
+          export GIT_ASKPASS="${RUNNER_TEMP}/git-askpass.sh"
+          printf '%s\n' '#!/bin/sh' \
+            'case "$1" in Username*) echo x-access-token ;; *) printf "%s\n" "$GH_TOKEN" ;; esac' \
+            > "$GIT_ASKPASS"
+          chmod 700 "$GIT_ASKPASS"
+          LOG="${RUNNER_TEMP}/clone.log"
+          for attempt in 1 2 3; do
+            rc=0
+            git -c credential.helper= -c advice.detachedHead=false \
+              clone --quiet --depth 1 --branch "v${VERSION}" \
+              "https://github.com/nemarDatasets/${DATASET_ID}.git" . > "$LOG" 2>&1 || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              break
+            fi
+            if grep -q 'Remote branch .* not found' "$LOG"; then
+              echo "::error::${DATASET_ID} has no tag v${VERSION}"
+              exit 1
+            fi
+            echo "::warning::clone attempt ${attempt} failed (git exit ${rc})"
+            if [ "$attempt" -lt 3 ]; then
+              sleep 10
+            fi
+          done
+          rm -f "$GIT_ASKPASS"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::could not clone ${DATASET_ID} at v${VERSION}"
+            exit 1
+          fi
+          echo "Cloned ${DATASET_ID} at v${VERSION}"
 
-      # Runs AFTER the dataset checkout above, and into its own `path:`,
-      # deliberately: that checkout targets the default workspace root with
-      # no `path:` of its own, and actions/checkout's clean step is scoped
-      # to whatever directory it is checking out into. Checking out .github
-      # first at a subdirectory and the dataset repo second (at the
-      # workspace root, the common ordering mistake) would let the dataset
-      # checkout's `git clean -ffdx` -- recursive from the root -- remove
-      # this subdirectory as untracked before the cleanup step below ever
-      # reads scripts/archive-cleanup-plan.sh from it.
+      # Runs AFTER the dataset clone above, and into its own `path:`, deliberately:
+      # the clone fills the workspace root, and git refuses to clone into a
+      # directory that is not empty.
       - name: Checkout .github (for storage_location.py and archive-cleanup-plan.sh)
         uses: actions/checkout@v4
         with:
@@ -788,6 +814,14 @@ jobs:
               console.warn("::warning::" + absent + " of " + files.length + " files are absent upstream; archive is partial but usable");
             }
           }
+
+          // A stream error without a listener (a dangling link, say) ends here. Node's own
+          // report prints the whole error, path included. Exit now: the build is broken,
+          // and the wrapper removes any partial object.
+          process.on("uncaughtException", function (err) {
+            console.error("Uncaught exception:", errorLabel(err));
+            process.exit(1);
+          });
 
           process.on("unhandledRejection", function (err) {
             console.error("Unhandled rejection:", errorLabel(err));
