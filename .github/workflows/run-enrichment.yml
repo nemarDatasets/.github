@@ -151,8 +151,17 @@ jobs:
               -H "X-Webhook-Token: $NEMAR_WEBHOOK_TOKEN" \
               -d "{\"dataset_id\": \"$REPO_NAME\", \"force\": $FORCE, \"client_commits\": true, \"ref\": \"$BRANCH_REF\"}") || HTTP_CODE=0
             echo "attempt $attempt: HTTP $HTTP_CODE"
-            cat "$BODY_FILE"
-            echo
+            # The log is public and the body holds the dataset's metadata, private datasets
+            # included: only known words, flags and counts are shown.
+            jq -r '
+              def word: if . == null then "-" elif type == "string" and test("^[a-z0-9_-]{1,40}$") then . else "?" end;
+              def flag: if type == "boolean" then tostring else "-" end;
+              def num: if type == "number" then tostring else "-" end;
+              def count: if type == "array" then length else 0 end;
+              "stage=\(.pipeline_stage | word) commit_mode=\(.commit_mode | word) skipped=\(.skipped | flag)",
+              "authors=\(.seeded_fields.authors | num) related_identifiers=\(.seeded_fields.related_identifiers | num) funding_references=\(.seeded_fields.funding_references | num) enriched_fields=\(.enriched_fields | count)",
+              "valid=\(.validation.valid | flag) blocking_issues=\(.validation.blocking_issues | count) warnings=\(.validation.warnings | count) pruned_dois=\(.pruned_dois | count) demoted_dois=\(.demoted_dois | count)"
+            ' "$BODY_FILE" 2>/dev/null || echo "the response is not the expected JSON"
             if [ "$HTTP_CODE" -ge 200 ] && [ "$HTTP_CODE" -lt 300 ]; then
               break
             fi
@@ -236,7 +245,7 @@ jobs:
           # The Worker's push webhook filters these output paths from central dispatch.
           # A leftover per-repo llm-enrichment.yml can still run on the metadata push
           # until the owner removes it from the dataset fleet.
-          git commit -m "$COMMIT_MESSAGE"
+          git commit --quiet -m "$COMMIT_MESSAGE"
 
           # Concurrent enrichment runs (e.g. cutover window where the old
           # per-repo workflow and this central one both fire on the same
@@ -245,7 +254,7 @@ jobs:
           # so the rebase normally fast-forwards.
           pushed=0
           for attempt in 1 2 3; do
-            if git pull --rebase origin "$BRANCH_REF" && git push origin "HEAD:$BRANCH_REF"; then
+            if git pull --quiet --rebase origin "$BRANCH_REF" && git push origin "HEAD:$BRANCH_REF"; then
               pushed=1
               break
             fi
