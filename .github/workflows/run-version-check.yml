@@ -152,5 +152,5 @@ jobs:
           jq -n --arg c "$CONCLUSION" --arg t "$TITLE" \
                 --arg s "$SUMMARY"$'\n\n'"[View central run logs]($DETAILS_URL)" \
              '{status:"completed", conclusion:$c, output:{title:$t, summary:$s}}' \
-            | gh api -X PATCH "repos/nemarDatasets/$DATASET_ID/check-runs/$CHECK_ID" --input -
+            | gh api -X PATCH "repos/nemarDatasets/$DATASET_ID/check-runs/$CHECK_ID" --silent --input -
           echo "Finalized check-run $CHECK_ID -> $CONCLUSION"

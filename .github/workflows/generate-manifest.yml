@@ -141,8 +141,12 @@ jobs:
         run: |
           set -euo pipefail
           rm -rf /tmp/repo
-          git clone --depth 1 --branch "$TAG" --no-checkout \
-            "https://x-access-token:${GH_TOKEN}@github.com/nemarDatasets/${DATASET_ID}.git" \
+          # The token goes in through git's env config, not argv, and is not stored.
+          AUTH="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::${AUTH##* }"
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraheader GIT_CONFIG_VALUE_0="$AUTH" \
+            git clone --depth 1 --branch "$TAG" --no-checkout \
+            "https://github.com/nemarDatasets/${DATASET_ID}.git" \
             /tmp/repo
           echo "Cloned ${DATASET_ID}@${TAG} into /tmp/repo"
 

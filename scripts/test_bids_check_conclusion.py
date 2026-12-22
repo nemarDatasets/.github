@@ -45,7 +45,7 @@ NO_REPORT_DETAIL = (
     "See the linked central run logs for details."
 )
 LOG_LINK = "\n\n[View central run logs](https://github.com/nemarDatasets/.github/actions/runs/123)"
-PATCH_ARGS = ["api", "-X", "PATCH", "repos/nemarDatasets/nm099900/check-runs/42", "--input", "-"]
+PATCH_ARGS = ["api", "-X", "PATCH", "repos/nemarDatasets/nm099900/check-runs/42", "--silent", "--input", "-"]
 
 
 def token_wiring(steps):
