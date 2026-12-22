@@ -143,6 +143,9 @@ jobs:
           # Not actions/checkout: it prints the commit subject, and this log is public.
           # The token goes in through git's env config, not argv, and is not stored.
           AUTH="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::${AUTH##* }"
+          # As actions/checkout does: LFS objects are not fetched.
+          export GIT_LFS_SKIP_SMUDGE=1 GIT_TERMINAL_PROMPT=0
           git init --quiet --initial-branch=main .
           git remote add origin "https://github.com/nemarDatasets/${DATASET_ID}.git"
           for attempt in 1 2 3; do
@@ -199,7 +202,11 @@ jobs:
           # The arguments after `--json --ignoreWarnings` are nemar-cli's validator-version.json
           # `args`, the one declaration its CLI reads (nemarOrg/nemar-cli#3100). nemar-cli's drift
           # test (nightly) catches a difference between this line and that declaration.
-          deno run -A "jsr:@bids/validator@${VALIDATOR_VERSION}" . --json --ignoreWarnings --max-rows -1 > .nemar/validation.json || true
+          deno run -A "jsr:@bids/validator@${VALIDATOR_VERSION}" . --json --ignoreWarnings --max-rows -1 > .nemar/validation.json 2> /tmp/validator.err || echo "Validator exit code: $?"
+          # Its messages can name files, so only the kinds of error are printed.
+          grep -v Download /tmp/validator.err \
+            | grep -oE '\b([A-Z][A-Za-z]*Error|NotFound|PermissionDenied|TimedOut|Module not found|error sending request)\b' \
+            | sort | uniq -c || true
           # This log is public, so the report is not printed; the step below gives counts.
 
       - name: Collect git-annex pointer files
@@ -368,7 +375,7 @@ jobs:
                     "| `\(.location // "-")` | `\(.code)\(if .subCode then " / " + .subCode else "" end)` | \((.issueMessage // "") | gsub("[\n|]"; " ") | .[0:140]) |"
                   ) | join("\n"))
                 + "\n\n</details>"
-                + (if $n > 50 then "\n\n_...and \($n - 50) more error(s) not shown; run `nemar dataset validate` on your copy for the full list._" else "" end)
+                + (if $n > 50 then "\n\n_...and \($n - 50) more error(s) not shown; run `nemar dataset validate --verbose` on your copy for the full list._" else "" end)
             ' "$ANNEX_DIR/errors-classified.json" > /tmp/error-details.md || true
             # The public log gets the codes and counts; the files are on the check-run.
             jq -r '[.[] | select(.annexClass != "skipped") | .code] | group_by(.)[] | "\(.[0]) x \(length)"' "$ANNEX_DIR/errors-classified.json"
@@ -447,5 +454,5 @@ jobs:
             '{status: "completed", conclusion: $conclusion,
               output: ({title: $title, summary: $summary}
                        + (if ($text | length) > 0 then {text: $text} else {} end))}' \
-            | gh api -X PATCH "repos/nemarDatasets/$DATASET_ID/check-runs/$CHECK_ID" --input -
+            | gh api -X PATCH "repos/nemarDatasets/$DATASET_ID/check-runs/$CHECK_ID" --silent --input -
           echo "Finalized check-run $CHECK_ID -> $CONCLUSION"

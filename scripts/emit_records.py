@@ -288,8 +288,8 @@ def build_record(
     modality = MODALITY.get(suffix)
     if modality is None:
         print(
-            f"::warning::[emit_records] skipping {relpath}: unknown BIDS suffix "
-            f"{suffix!r} has no modality mapping (modality is required)",
+            "::warning::[emit_records] skipping a file: its BIDS suffix has no "
+            "modality mapping (modality is required)",
             file=sys.stderr,
             flush=True,
         )

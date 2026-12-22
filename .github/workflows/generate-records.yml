@@ -116,8 +116,12 @@ jobs:
         run: |
           set -euo pipefail
           rm -rf /tmp/repo
-          git clone --depth 1 --branch "$TAG" --no-checkout \
-            "https://x-access-token:${GH_TOKEN}@github.com/nemarDatasets/${DATASET_ID}.git" \
+          # The token goes in through git's env config, not argv, and is not stored.
+          AUTH="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::${AUTH##* }"
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraheader GIT_CONFIG_VALUE_0="$AUTH" \
+            git clone --depth 1 --branch "$TAG" --no-checkout \
+            "https://github.com/nemarDatasets/${DATASET_ID}.git" \
             /tmp/repo
           echo "Cloned ${DATASET_ID}@${TAG} into /tmp/repo"
 
@@ -131,9 +135,6 @@ jobs:
             --version "$VERSION" \
             --repo-dir /tmp/repo \
             --out-dir /tmp/out
-          echo "--- records.json head ---"
-          head -c 2000 /tmp/out/records.json || true
-          echo
 
       - name: Validate records.json against neuroschema v0.8.1
         id: validate-records
@@ -171,7 +172,7 @@ jobs:
               for err in validate_document(doc, schema_dir=SCHEMA_DIR):  # root -> record
                   bad += 1
                   path = ".".join(str(p) for p in err.absolute_path) or "(root)"
-                  print(f"::error::[{i}] {path}: {err.message}")
+                  print(f"::error::[{i}] {path}: does not satisfy {err.validator!r}")
           print(f"{'VALID' if bad == 0 else 'INVALID'}: {len(docs)} record(s), {bad} error(s)")
           sys.exit(1 if bad else 0)
           PY
@@ -222,10 +223,10 @@ jobs:
             --records-path /tmp/out/records.json \
             --dataset-id "$DATASET_ID" \
             --version "$VERSION" \
-            --repo-dir /tmp/repo
-          echo "--- records.json head (post Tier-2) ---"
-          head -c 1500 /tmp/out/records.json || true
-          echo
+            --repo-dir /tmp/repo 2> /tmp/patch-duration.err \
+            || { echo "::error::Duration patch failed"; exit 1; }
+          # Its warnings name files, and this log is public.
+          echo "Duration patch: $(grep -c . /tmp/patch-duration.err || true) line(s) on stderr"
 
       - name: Upload records.json to S3
         id: upload

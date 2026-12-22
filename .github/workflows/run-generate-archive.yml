@@ -208,8 +208,12 @@ jobs:
         run: |
           set -euo pipefail
           rm -rf /tmp/archive-preflight-repo
-          git clone --quiet --depth 1 --branch "v${VERSION}" --no-checkout \
-            "https://x-access-token:${GH_TOKEN}@github.com/nemarDatasets/${DATASET_ID}.git" \
+          # The token goes in through git's env config, not argv, and is not stored.
+          AUTH="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::${AUTH##* }"
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraheader GIT_CONFIG_VALUE_0="$AUTH" \
+            git clone --quiet --depth 1 --branch "v${VERSION}" --no-checkout \
+            "https://github.com/nemarDatasets/${DATASET_ID}.git" \
             /tmp/archive-preflight-repo
 
       - name: Derive totals from the git tree
@@ -325,6 +329,9 @@ jobs:
           # Not actions/checkout: it prints the commit subject, and this log is public.
           # The token goes in through git's env config, not argv, and is not stored.
           AUTH="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::${AUTH##* }"
+          # As actions/checkout does: LFS objects are not fetched.
+          export GIT_LFS_SKIP_SMUDGE=1 GIT_TERMINAL_PROMPT=0
           git init --quiet --initial-branch=main .
           git remote add origin "https://github.com/nemarDatasets/${DATASET_ID}.git"
           for attempt in 1 2 3; do
@@ -341,15 +348,8 @@ jobs:
           git checkout --quiet --detach FETCH_HEAD
           echo "Checked out $(git rev-parse HEAD)"
 
-      # Runs AFTER the dataset checkout above, and into its own `path:`,
-      # deliberately: that checkout targets the default workspace root with
-      # no `path:` of its own, and actions/checkout's clean step is scoped
-      # to whatever directory it is checking out into. Checking out .github
-      # first at a subdirectory and the dataset repo second (at the
-      # workspace root, the common ordering mistake) would let the dataset
-      # checkout's `git clean -ffdx` -- recursive from the root -- remove
-      # this subdirectory as untracked before the cleanup step below ever
-      # reads scripts/archive-cleanup-plan.sh from it.
+      # Into its own `path:`: the dataset checkout above is the workspace root,
+      # and a second checkout there would replace it.
       - name: Checkout .github (for scripts/archive-cleanup-plan.sh)
         uses: actions/checkout@v4
         with:
@@ -410,7 +410,7 @@ jobs:
                 if (m3) return m3[1];
               }
             } catch (e) {
-              console.warn("  resolveAnnexKey failed: " + (e.code || e.name)); // public log: no path
+              console.warn("  resolveAnnexKey failed: " + reason(e));
             }
             return null;
           }
@@ -503,7 +503,15 @@ jobs:
           function hollowObjectError(key, expected, actual) {
             var e = new Error("object is " + actual + " bytes; key declares " + expected);
             e.nemarAbsent = true;
+            e.code = "SIZE_MISMATCH";
             return e;
+          }
+
+          // This log is public and error messages carry file paths, so only an
+          // error's code or name is ever printed.
+          function reason(err) {
+            var status = err && err.$metadata && err.$metadata.httpStatusCode;
+            return ((err && (err.code || err.name)) || "unknown error") + (status ? " (HTTP " + status + ")" : "");
           }
 
           // S3 answered authoritatively that the object is not there, or we
@@ -544,14 +552,14 @@ jobs:
             archive.pipe(passThrough);
 
             archive.on("warning", function (err) {
-              console.warn("Archive warning:", err.message);
+              console.warn("Archive warning:", reason(err));
             });
             archive.on("error", function (err) {
-              console.error("Archive error:", err.message);
+              console.error("Archive error:", reason(err));
               process.exitCode = 1;
             });
             passThrough.on("error", function (err) {
-              console.error("Stream error:", err.message);
+              console.error("Stream error:", reason(err));
               process.exitCode = 1;
             });
 
@@ -586,7 +594,7 @@ jobs:
             });
 
             var uploadDone = upload.done().catch(function (err) {
-              console.error("S3 Upload error:", err.message);
+              console.error("S3 Upload error:", reason(err));
               process.exitCode = 1;
               throw err;
             });
@@ -699,7 +707,14 @@ jobs:
                   }
                   archive.append(resp.Body, { name: rel });
                 } else {
-                  archive.append(fs.createReadStream(item.full), { name: rel });
+                  // Opened first, so a file that cannot be opened is counted
+                  // below and never enters the archive's queue.
+                  var file = fs.createReadStream(null, { fd: fs.openSync(item.full, "r") });
+                  file.on("error", function (err) {
+                    console.error("::error::Could not read a dataset file: " + reason(err));
+                    process.exit(1);
+                  });
+                  archive.append(file, { name: rel });
                 }
                 await entryDone;
                 if (annexKey) annexed++;
@@ -710,7 +725,7 @@ jobs:
                 if (isAbsent) absent++;
                 else unreadable++;
                 if (skipped < 10) {
-                  console.warn("  Skipping a file (" + (isAbsent ? "absent" : "unreadable") + "): " + (err.code || err.name)); // public log: no path
+                  console.warn("  Skipping a file (" + (isAbsent ? "absent" : "unreadable") + "): " + reason(err));
                 } else if (skipped === 10) {
                   console.warn("  (suppressing further skip warnings)");
                 }
@@ -754,7 +769,7 @@ jobs:
               // We could not read objects the bucket may well still hold, so the
               // zip is unreliable. Fail: the wrapper deletes the partial and the
               // retry path rebuilds it.
-              console.error("::error::" + unreadable + " annexed files could not be read from S3 (not 404); archive is unreliable");
+              console.error("::error::" + unreadable + " files could not be read (not 404); archive is unreliable");
               process.exitCode = 1;
             } else if (attempted > 0 && absentRatio >= 0.9) {
               console.error("::error::" + absent + " of " + attempted + " annexed objects (" + Math.round(absentRatio * 100) + "%) were absent from S3; that is a failed read path, not a partial dataset. Archive rejected.");
@@ -776,12 +791,17 @@ jobs:
           }
 
           process.on("unhandledRejection", function (err) {
-            console.error("Unhandled rejection:", err);
+            console.error("Unhandled rejection:", reason(err));
             process.exitCode = 1;
           });
 
+          process.on("uncaughtException", function (err) {
+            console.error("Uncaught exception:", reason(err));
+            process.exit(1);
+          });
+
           main().catch(function (err) {
-            console.error("Fatal:", err);
+            console.error("Fatal:", reason(err));
             process.exitCode = 1;
           });
           ARCHIVE_SCRIPT

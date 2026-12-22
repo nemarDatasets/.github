@@ -198,11 +198,17 @@ def parse_annex_pointer_content(content: str) -> str | None:
     return m.group(1) if m else None
 
 
+def key_label(key: str) -> str:
+    """The part of a key before its digest or name: the logs are public."""
+    head, found, _ = key.partition("--")
+    return repr(head) if found else "(unrecognized)"
+
+
 def extract_size_from_key(key: str) -> int:
     m = KEY_SIZE_RE.search(key)
     if not m:
         print(
-            f"[emit_manifest] warning: could not extract size from annex key {key!r}; "
+            f"[emit_manifest] warning: could not extract size from annex key {key_label(key)}; "
             f"defaulting to 0",
             file=sys.stderr,
             flush=True,
@@ -241,7 +247,7 @@ def _note_short_digest(key: str, found: int, expected: int) -> None:
     short_digest_count += 1
     if short_digest_count <= SHORT_DIGEST_WARNING_LIMIT:
         print(
-            f"[emit_manifest] warning: annex key {key!r} has a {found}-character "
+            f"[emit_manifest] warning: annex key {key_label(key)} has a {found}-character "
             f"digest, its backend's is {expected}; carried as found",
             file=sys.stderr,
             flush=True,
@@ -273,7 +279,7 @@ def extract_checksum_from_key(key: str) -> str:
     if not m:
         print(
             f"[emit_manifest] warning: could not extract checksum from annex key "
-            f"{key!r}; defaulting to empty string",
+            f"{key_label(key)}; defaulting to empty string",
             file=sys.stderr,
             flush=True,
         )
@@ -304,7 +310,7 @@ def extract_algo_from_key(key: str) -> str:
     if not m:
         print(
             f"[emit_manifest] warning: could not extract hash algorithm from annex "
-            f"key {key!r}; defaulting to sha256",
+            f"key {key_label(key)}; defaulting to sha256",
             file=sys.stderr,
             flush=True,
         )
@@ -685,8 +691,8 @@ def verify_canaries(*, dataset_id: str, version: str, files: dict) -> None:
                 ok_status = e.code
             except (urllib.error.URLError, TimeoutError) as e:
                 print(
-                    f"[canary] HEAD threw dataset={dataset_id} tag={tag} path={path} "
-                    f"attempt={attempt + 1}: {e}",
+                    f"[canary] HEAD threw dataset={dataset_id} tag={tag} "
+                    f"attempt={attempt + 1}: {type(e).__name__}",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -698,11 +704,11 @@ def verify_canaries(*, dataset_id: str, version: str, files: dict) -> None:
             failures.append((path, ok_status))
 
     if failures:
-        summary = ", ".join(f"{p} (HTTP {s})" for p, s in failures)
+        summary = ", ".join(sorted({f"HTTP {s}" for _, s in failures}))
         raise RuntimeError(
             f"Manifest canary failed: {len(failures)}/{len(canaries)} git:-keyed "
             f"files do not resolve on raw.githubusercontent.com at tag {tag}. "
-            f"Failing paths: {summary}. The version tag may not exist on GitHub "
+            f"Answers: {summary}. The version tag may not exist on GitHub "
             f"yet, the repo may be private, or the blob may have been removed by "
             f"a retag."
         )

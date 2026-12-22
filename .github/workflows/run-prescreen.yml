@@ -202,7 +202,9 @@ jobs:
           # limits and quoting hazards entirely.
           if ! OUT=$(claude -p --model haiku --output-format json \
               --disallowedTools "Bash,Read,Edit,Write,WebFetch,WebSearch" < /tmp/prompt.txt 2>/tmp/claude.err); then
-            echo "::error::claude invocation failed"; cat /tmp/claude.err; exit 1
+            echo "::error::claude invocation failed ($(wc -c < /tmp/claude.err) bytes on stderr)"
+            grep -oiE 'rate limit|overloaded|unauthorized|invalid api key|timed out|command not found' /tmp/claude.err | sort | uniq -c || true
+            exit 1
           fi
           RESULT=$(echo "$OUT" | jq -r '.result // empty')
           # Strip accidental ```json fences if the model added them.

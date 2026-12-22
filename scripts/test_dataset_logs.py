@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
 """The steps that read a dataset print none of its content to the public log.
 
-Runs each step's own shell; git fetches from a real local repository.
+Runs each step's own shell; git fetches from a real local repository, and the
+archive script talks to a local HTTP server that answers as S3 does.
 
 Run:
-    python scripts/test_dataset_logs.py    (needs PyYAML, jq and git)
+    python scripts/test_dataset_logs.py    (needs PyYAML, jq, git, node and bun)
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import yaml
@@ -33,7 +38,29 @@ REPORT = {
 def step(workflow: str, name: str) -> str:
     jobs = yaml.safe_load((WORKFLOWS / workflow).read_text())["jobs"].values()
     found, = [s for j in jobs for s in j["steps"] if s.get("name") == name]
-    return found["run"]
+    return re.sub(r"\$\{\{.*?\}\}", "expression", found["run"])
+
+
+class Bucket(BaseHTTPRequestHandler):
+    """Holds one short object; every other key is absent. Accepts uploads."""
+
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        found = "MD5E-s5--" in self.path
+        body = b"abc" if found else b"<Error><Code>NoSuchKey</Code><Message>x</Message></Error>"
+        self.send_response(200 if found else 404)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_PUT(self):
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        self.send_response(200)
+        self.send_header("ETag", '"x"')
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
 
 class DatasetLogTest(unittest.TestCase):
@@ -55,11 +82,12 @@ class DatasetLogTest(unittest.TestCase):
         path.write_text(text)
         path.chmod(0o755)
 
-    def run_shell(self, script: str, cwd: Path | None = None, **env) -> str:
+    def run_shell(self, script: str, cwd: Path | None = None, code: int = 0, **env) -> str:
+        script = script.replace("/tmp/", f"{self.tmp}/")  # one directory per test
         done = subprocess.run(["bash", "-e", "-c", script], cwd=cwd or self.work,
                               env=self.env | env, text=True, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT)
-        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertEqual(done.returncode, code, done.stdout)
         return done.stdout
 
     def remote(self) -> str:
@@ -84,9 +112,17 @@ class DatasetLogTest(unittest.TestCase):
                 work = self.tmp / workflow
                 work.mkdir()
                 log = self.run_shell(step(workflow, name), cwd=work, HEAD_SHA=sha, VERSION="1.0.0")
-                self.assertEqual(log.strip(), f"Checked out {sha}")
+                self.assertNotIn(SECRET, log)
+                self.assertEqual(log.splitlines()[-1], f"Checked out {sha}")
                 self.assertEqual((work / "file").read_text(), "one\n")
                 self.assertNotIn("extraheader", (work / ".git/config").read_text())
+
+    def test_a_checkout_that_cannot_fetch_fails(self):
+        self.remote()
+        self.program("sleep", "#!/bin/sh\n")
+        log = self.run_shell(step("run-bids-validation.yml", "Checkout target dataset repo at head_sha"),
+                             code=1, HEAD_SHA="0" * 40)
+        self.assertIn("::error::Could not fetch the dataset repository", log)
 
     def test_no_dataset_checkout_of_an_exact_commit_uses_the_action(self):
         for path in sorted(WORKFLOWS.glob("*.y*ml")):
@@ -108,23 +144,100 @@ class DatasetLogTest(unittest.TestCase):
         self.assertIn("TSV_EQUAL_ROWS x 1", log)
         self.assertIn("found 1 error(s)", log)
 
-    def test_prescreen_prints_the_verdict_without_its_reasons(self):
-        script = step("run-prescreen.yml", "Build context and run pre-screen")
+    def test_validator_messages_are_not_printed(self):
+        self.program("deno", f"#!/bin/sh\necho 'error: Uncaught NotFound: open /sub-{SECRET}' >&2\nexit 1\n")
+        log = self.run_shell(step("run-bids-validation.yml", "Run BIDS validator"),
+                             VALIDATOR_VERSION="3.0.2")
+        self.assertNotIn(SECRET, log)
+        self.assertIn("Validator exit code: 1", log)
+        self.assertIn("NotFound", log)
+
+    def test_finalizing_a_check_run_does_not_print_the_answer(self):
+        # As the real gh: the answer repeats the request, and --silent drops it.
+        self.program("gh", "#!/bin/sh\nbody=$(cat)\nprintf '%s' \"$body\" > \"$HOME/sent\"\n"
+                     "case \" $* \" in *' --silent '*) ;; *) printf '%s\\n' \"$body\";; esac\n")
+        details = self.tmp / "error-details.md"
+        details.write_text(SECRET)
+        script = step("run-bids-validation.yml", "Finalize check-run on the dataset repo")
+        log = self.run_shell(script,
+                             CHECK_ID="1", CONCLUSION="failure", TITLE="t", SUMMARY="s")
+        self.assertNotIn(SECRET, log)
+        self.assertIn("Finalized check-run 1 -> failure", log)
+        self.assertEqual(json.loads((self.tmp / "sent").read_text())["output"]["text"], SECRET)
+
+    def prescreen(self, claude: str, code: int = 0) -> str:
         (self.work / "dataset").mkdir()
         (self.work / "dataset/README").write_text(SECRET)
         (self.work / "dataset/dataset_description.json").write_text(json.dumps({"Name": SECRET}))
-        verdict = json.dumps({"verdict": "pass", "reasons": [SECRET, SECRET]})
-        self.program("claude", "#!/bin/sh\ncat > /dev/null\n"
-                     f"cat <<'EOF'\n{json.dumps({'result': verdict})}\nEOF\n")
-        log = self.run_shell(script)
+        self.program("claude", f"#!/bin/sh\ncat > /dev/null\n{claude}")
+        log = self.run_shell(step("run-prescreen.yml", "Build context and run pre-screen"), code=code)
         self.assertNotIn(SECRET, log)
+        return log
+
+    def test_prescreen_prints_the_verdict_without_its_reasons(self):
+        verdict = json.dumps({"verdict": "pass", "reasons": [SECRET, SECRET]})
+        log = self.prescreen(f"cat <<'EOF'\n{json.dumps({'result': verdict})}\nEOF\n")
         self.assertIn("Verdict: pass, 2 reason(s)", log)
 
-    def test_archive_warnings_name_no_file(self):
-        script = step("run-generate-archive.yml", "Write archive script")
-        for line in script.splitlines():
-            if "console." in line:
-                self.assertNotRegex(line, r"\b(rel|filePath|item\.full)\b")
+    def test_prescreen_failures_do_not_print_the_answer(self):
+        with self.subTest("no verdict"):
+            log = self.prescreen(f"echo '{json.dumps({'result': SECRET})}'\n", code=1)
+            self.assertRegex(log, r"did not return a valid verdict JSON \( *8 bytes\)")
+        shutil.rmtree(self.work / "dataset")
+        with self.subTest("failed call"):
+            log = self.prescreen(f"echo 'rate limit {SECRET}' >&2\nexit 1\n", code=1)
+            self.assertIn("claude invocation failed", log)
+            self.assertIn("rate limit", log)
+
+    def test_the_archive_script_names_no_file(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Bucket)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        for name in ("Install streaming dependencies", "Write archive script"):
+            self.run_shell(step("run-generate-archive.yml", name))
+        (self.work / "README").write_text("x")
+        env = {
+            "VERSION": "1.0.0", "NODE_PATH": f"{self.tmp}/archive-deps/node_modules",
+            "AWS_ENDPOINT_URL": f"http://127.0.0.1:{server.server_port}", "AWS_REGION": "us-east-2",
+            "AWS_ACCESS_KEY_ID": "local", "AWS_SECRET_ACCESS_KEY": "local",
+        }
+        run = "node /tmp/stream-archive.js"
+        for number, key in enumerate(("MD5E-s5--aa.dat", "MD5E-s9--bb.dat")):
+            (self.work / f"{SECRET}{number}").symlink_to(f".git/annex/objects/{key}/{key}")
+        with self.subTest("absent files: a rejected archive"):
+            log = self.run_shell(run, code=1, **env)
+            self.assertNotIn(SECRET, log)
+            self.assertIn("(absent): SIZE_MISMATCH", log)
+            self.assertIn("(absent): NoSuchKey (HTTP 404)", log)
+        (self.work / f"{SECRET}2").symlink_to("nowhere")
+        with self.subTest("a file that cannot be opened"):
+            log = self.run_shell(run, code=1, **env)
+            self.assertNotIn(SECRET, log)
+            self.assertIn("(unreadable): ENOENT", log)
+            self.assertIn("1 files could not be read", log)
+        (self.work / f"{SECRET}2").unlink()
+        (self.work / f"{SECRET}2").symlink_to(self.tmp)
+        with self.subTest("a file that fails while it is read"):
+            log = self.run_shell(run, code=1, **env)
+            self.assertNotIn(SECRET, log)
+            self.assertIn("Could not read a dataset file: EISDIR", log)
+        for path in self.work.glob(f"{SECRET}*"):
+            path.unlink()
+        with self.subTest("a good archive"):
+            self.assertIn("Archive complete: 0 annexed + 1 regular", self.run_shell(run, **env))
+
+    def test_manifest_and_records_warnings_name_no_file(self):
+        scripts = Path(__file__).resolve().parent
+        log = self.run_shell(
+            f"{sys.executable} -c 'import emit_manifest as m\n"
+            f"m.extract_size_from_key(\"WORM-m1--{SECRET}.dat\")\n"
+            f"m.extract_checksum_from_key(\"WORM-s1-m1--{SECRET}.dat\")\n"
+            f"m.extract_checksum_from_key(\"MD5E-s1--ab.{SECRET}\")\n"
+            f"m.extract_algo_from_key(\"{SECRET}\")'", PYTHONPATH=str(scripts))
+        self.assertNotIn(SECRET, log)
+        self.assertIn("'WORM-m1'", log)
+        self.assertIn("(unrecognized)", log)
 
 
 if __name__ == "__main__":
