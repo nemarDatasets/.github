@@ -21,9 +21,11 @@ def run(main: Callable[[], int], name: str) -> int:
         return main()
     except Exception as error:  # noqa: BLE001 - reported below, and the exit code stays 1
         place = traceback.extract_tb(error.__traceback__)[-1]
-        # The innermost frame of the script itself, not of a library it called.
+        # The innermost frame of the script itself, not of a library it called. Matched by its
+        # code object: sys.argv[0] is relative when the script was started by a relative path.
+        script = main.__code__.co_filename
         for frame in traceback.extract_tb(error.__traceback__):
-            if frame.filename == sys.argv[0]:
+            if frame.filename == script:
                 place = frame
         print(
             f"::error::[{name}] {type(error).__name__} in {place.name}, line {place.lineno} "
