@@ -42,6 +42,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -201,12 +202,7 @@ def parse_annex_pointer_content(content: str) -> str | None:
 def extract_size_from_key(key: str) -> int:
     m = KEY_SIZE_RE.search(key)
     if not m:
-        print(
-            f"[emit_manifest] warning: could not extract size from annex key {key!r}; "
-            f"defaulting to 0",
-            file=sys.stderr,
-            flush=True,
-        )
+        odd_key_counts["without a size; it is written as 0"] += 1
         return 0
     return int(m.group(1))
 
@@ -228,36 +224,15 @@ def identify_annex_backend(key: str) -> tuple[str, int] | None:
     return name, length
 
 
-# A short digest is carried as found, never refused. Its warning is bounded so
-# a dataset full of them cannot flood the run log: the first
-# SHORT_DIGEST_WARNING_LIMIT are printed, every one is counted, and main()
-# prints one summary line at the end of the run.
-SHORT_DIGEST_WARNING_LIMIT = 20
-short_digest_count = 0
+# An odd annex key is carried, never refused. The key can hold a file name and the
+# log is public, so each kind is counted and main() prints one line per kind.
+odd_key_counts: Counter[str] = Counter()
 
 
-def _note_short_digest(key: str, found: int, expected: int) -> None:
-    global short_digest_count
-    short_digest_count += 1
-    if short_digest_count <= SHORT_DIGEST_WARNING_LIMIT:
-        print(
-            f"[emit_manifest] warning: annex key {key!r} has a {found}-character "
-            f"digest, its backend's is {expected}; carried as found",
-            file=sys.stderr,
-            flush=True,
-        )
-
-
-def report_short_digests() -> None:
-    """One summary line on stderr when any short digest was carried as found."""
-    if short_digest_count:
-        print(
-            f"[emit_manifest] warning: {short_digest_count} annex keys had a digest "
-            f"shorter than their backend's; first "
-            f"{min(short_digest_count, SHORT_DIGEST_WARNING_LIMIT)} shown",
-            file=sys.stderr,
-            flush=True,
-        )
+def report_odd_keys() -> None:
+    """One summary line on stderr for each kind of odd annex key met."""
+    for kind, count in odd_key_counts.items():
+        print(f"[emit_manifest] warning: {count} annex key(s) {kind}", file=sys.stderr, flush=True)
 
 
 def extract_checksum_from_key(key: str) -> str:
@@ -271,12 +246,7 @@ def extract_checksum_from_key(key: str) -> str:
     """
     m = KEY_CHECKSUM_RE.search(key)
     if not m:
-        print(
-            f"[emit_manifest] warning: could not extract checksum from annex key "
-            f"{key!r}; defaulting to empty string",
-            file=sys.stderr,
-            flush=True,
-        )
+        odd_key_counts["without a checksum; it is written as an empty string"] += 1
         return ""
     digest = m.group(1)
     identified = identify_annex_backend(key)
@@ -285,7 +255,7 @@ def extract_checksum_from_key(key: str) -> str:
         if len(digest) > length:
             return digest[:length]
         if len(digest) < length:
-            _note_short_digest(key, len(digest), length)
+            odd_key_counts["with a digest shorter than its backend's; carried as found"] += 1
     return digest
 
 
@@ -302,12 +272,7 @@ def extract_algo_from_key(key: str) -> str:
         return identified[0]
     m = KEY_ALGO_RE.match(key)
     if not m:
-        print(
-            f"[emit_manifest] warning: could not extract hash algorithm from annex "
-            f"key {key!r}; defaulting to sha256",
-            file=sys.stderr,
-            flush=True,
-        )
+        odd_key_counts["without a known hash algorithm; sha256 is assumed"] += 1
         return "sha256"
     return m.group(1).lower()
 
@@ -476,8 +441,8 @@ def _read_readme_blob(repo_dir: str, sha: str, *, dataset_id: str, version: str,
     except subprocess.CalledProcessError as e:
         print(
             f"[emit_manifest] readme_extract_failed dataset={dataset_id} "
-            f"version={version} candidate={candidate} sha={sha} "
-            f"reason=cat_file_error error={e}",
+            f"version={version} candidate={candidate} "
+            f"reason=cat_file_error exit={e.returncode}",
             file=sys.stderr,
             flush=True,
         )
@@ -576,7 +541,7 @@ def derive_readme(*, paths: set[str], files: dict, repo_dir: str, dataset_id: st
             print(
                 f"[emit_manifest] readme_truncated dataset={dataset_id} "
                 f"version={version} candidate={candidate} reason=non_utf8 "
-                f"size={len(blob)} sha256={sha256}",
+                f"size={len(blob)}",
                 file=sys.stderr,
                 flush=True,
             )
@@ -685,8 +650,8 @@ def verify_canaries(*, dataset_id: str, version: str, files: dict) -> None:
                 ok_status = e.code
             except (urllib.error.URLError, TimeoutError) as e:
                 print(
-                    f"[canary] HEAD threw dataset={dataset_id} tag={tag} path={path} "
-                    f"attempt={attempt + 1}: {e}",
+                    f"[canary] HEAD threw dataset={dataset_id} tag={tag} "
+                    f"attempt={attempt + 1}: {type(e).__name__}",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -698,14 +663,19 @@ def verify_canaries(*, dataset_id: str, version: str, files: dict) -> None:
             failures.append((path, ok_status))
 
     if failures:
-        summary = ", ".join(f"{p} (HTTP {s})" for p, s in failures)
-        raise RuntimeError(
+        statuses = ", ".join(
+            f"{count} with HTTP {status}"
+            for status, count in sorted(Counter(status for _path, status in failures).items())
+        )
+        message = (
             f"Manifest canary failed: {len(failures)}/{len(canaries)} git:-keyed "
             f"files do not resolve on raw.githubusercontent.com at tag {tag}. "
-            f"Failing paths: {summary}. The version tag may not exist on GitHub "
+            f"Failures: {statuses}. The version tag may not exist on GitHub "
             f"yet, the repo may be private, or the blob may have been removed by "
             f"a retag."
         )
+        print(f"::error::[canary] {message}", file=sys.stderr, flush=True)
+        raise RuntimeError(message)
     print(
         f"[canary] OK dataset={dataset_id} tag={tag} checked={len(canaries)}",
         flush=True,
@@ -764,7 +734,7 @@ def main(argv: list[str] | None = None) -> int:
         repo_dir=str(repo_dir),
     )
 
-    report_short_digests()
+    report_odd_keys()
 
     if args.verify_canary:
         verify_canaries(
@@ -798,7 +768,7 @@ def main(argv: list[str] | None = None) -> int:
         f"[emit_manifest] dataset={args.dataset_id} version={manifest['version']} "
         f"files={len(manifest['files'])} (annex={annex_count}, git={git_count}) "
         f"bytes={summary['totals']['bytes']} subjects={summary['totals']['subjects']} "
-        f"modalities={summary['modalities']}",
+        f"modalities={len(summary['modalities'])}",
         flush=True,
     )
     print(f"[emit_manifest] wrote {manifest_path}", flush=True)
@@ -808,4 +778,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    import public_log
+
+    sys.exit(public_log.run(main, "emit_manifest"))

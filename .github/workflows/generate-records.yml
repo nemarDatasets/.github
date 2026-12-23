@@ -17,7 +17,9 @@ name: Generate Records
 #   - workflow_dispatch                      (manual recovery / re-run)
 #
 # Artifacts:
-#   s3://nemar/<id>/version/v<X.Y.Z>-records.json   (records.json)
+#   s3://nemar/<root>version/v<X.Y.Z>-records.json   (records.json)
+# <root> is `<id>/`, or `prepublish/<id>/` for a dataset that is not published yet;
+# scripts/storage_location.py asks NEMAR which.
 #
 # Fully wired end to end (epic nemarOrg/nemar-cli#736, Phase 5 / #742): emit ->
 # neuroschema-validate -> Tier-2 biosigIO duration patch -> S3 upload ->
@@ -25,6 +27,9 @@ name: Generate Records
 # publish by run-version-doi.yml's trigger-records job. records.json is an S3
 # artifact served by the data plane (loadRecords); it is NOT committed back to
 # the dataset repo.
+#
+# THE LOG IS PUBLIC and the dataset may not be: print counts and sizes, never a
+# path, an annex key or file content.
 
 on:
   repository_dispatch:
@@ -131,9 +136,7 @@ jobs:
             --version "$VERSION" \
             --repo-dir /tmp/repo \
             --out-dir /tmp/out
-          echo "--- records.json head ---"
-          head -c 2000 /tmp/out/records.json || true
-          echo
+          echo "records.json: $(wc -c < /tmp/out/records.json) bytes"
 
       - name: Validate records.json against neuroschema v0.8.1
         id: validate-records
@@ -170,8 +173,9 @@ jobs:
           for i, doc in enumerate(docs):
               for err in validate_document(doc, schema_dir=SCHEMA_DIR):  # root -> record
                   bad += 1
-                  path = ".".join(str(p) for p in err.absolute_path) or "(root)"
-                  print(f"::error::[{i}] {path}: {err.message}")
+                  # The schema's side only: the message and the path quote the record.
+                  rule = "/".join(str(p) for p in err.absolute_schema_path)
+                  print(f"::error::record {i} breaks the schema rule {rule}")
           print(f"{'VALID' if bad == 0 else 'INVALID'}: {len(docs)} record(s), {bad} error(s)")
           sys.exit(1 if bad else 0)
           PY
@@ -187,9 +191,18 @@ jobs:
         continue-on-error: true
         run: python -m pip install --quiet -r nemar-cli/scripts/zarr/requirements.txt
 
+      # Where the dataset is stored, asked now and never assumed (nemarOrg/nemar-cli
+      # ADR 0194). The job stops here without an answer, and while the
+      # dataset is being promoted.
+      - name: Ask NEMAR where the dataset is stored
+        id: storage-location
+        env:
+          NEMAR_WEBHOOK_TOKEN: ${{ secrets.NEMAR_WEBHOOK_TOKEN }}
+        run: python3 -I -S scripts/storage_location.py write
+
       # --------------------------------------------------------------------
       # Upload the records.json snapshot to the per-version S3 key
-      #   s3://nemar/<id>/version/v<X.Y.Z>-records.json
+      #   s3://nemar/<root>version/v<X.Y.Z>-records.json
       # served by the data plane's GET /<id>/<version>/records.json route
       # (nemar-cli #706, epic #615 P2), then POST a records-ready callback to
       # the Worker for observability (epic #736 Phase 5 / #742). records.json is
@@ -205,6 +218,8 @@ jobs:
 
       - name: Patch null durations via biosigIO (Tier-2, best-effort)
         id: patch-durations
+        env:
+          STORAGE_ROOT: ${{ steps.storage-location.outputs.root }}
         run: |
           set -euo pipefail
           if [ "${{ steps.install-biosigio.outcome }}" != "success" ]; then
@@ -218,20 +233,34 @@ jobs:
           # fail the run. No re-validate needed -- the patch only writes numbers
           # into signal_summary's number|null duration/ntimes fields, so it
           # cannot drift the neuroschema shape.
+          # Its warnings, and the readers', name files: they stay on the runner.
+          LOG="${RUNNER_TEMP}/patch-duration.log"
+          rc=0
           python nemar-cli/scripts/patch_duration.py \
             --records-path /tmp/out/records.json \
             --dataset-id "$DATASET_ID" \
+            --storage-root "$STORAGE_ROOT" \
             --version "$VERSION" \
-            --repo-dir /tmp/repo
-          echo "--- records.json head (post Tier-2) ---"
-          head -c 1500 /tmp/out/records.json || true
-          echo
+            --repo-dir /tmp/repo > "$LOG" 2>&1 || rc=$?
+          grep -aE '^\[patch_duration\] dataset=[a-z0-9]+ version=[0-9A-Za-z.+-]+ gaps=[0-9]+ filled=[0-9]+ still_null=[0-9]+$' "$LOG" || true
+          WARNINGS=$(grep -acF '::warning::[patch_duration]' "$LOG" || true)
+          if [ "$WARNINGS" != "0" ]; then
+            echo "::warning::patch_duration.py gave ${WARNINGS} warning(s); the affected durations stay null"
+          fi
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::patch_duration.py exited ${rc}"
+            exit "$rc"
+          fi
+          echo "records.json after Tier-2: $(wc -c < /tmp/out/records.json) bytes"
 
       - name: Upload records.json to S3
         id: upload
+        env:
+          STORAGE_ROOT: ${{ steps.storage-location.outputs.root }}
         run: |
           set -euo pipefail
-          RECORDS_KEY="${DATASET_ID}/version/${TAG}-records.json"
+          : "${STORAGE_ROOT:?the storage lookup gave no root}"
+          RECORDS_KEY="${STORAGE_ROOT}version/${TAG}-records.json"
           aws s3 cp /tmp/out/records.json "s3://${S3_BUCKET}/${RECORDS_KEY}" \
             --content-type application/json \
             --region us-east-2

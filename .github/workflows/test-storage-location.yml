@@ -1,0 +1,59 @@
+name: Test storage location lookup
+
+# scripts/storage_location.py against a local HTTP stand-in, and how the
+# workflows that touch a dataset's storage use its answer.
+
+on:
+  pull_request:
+    paths:
+      - "scripts/**"
+      - ".github/workflows/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-storage-location-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  python-unit-test:
+    name: Python unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install PyYAML
+        run: python -m pip install --quiet pyyaml
+      - name: Run scripts tests
+        run: python scripts/test_storage_location.py
+      - uses: oven-sh/setup-bun@v2
+      # The packages run-generate-archive.yml installs, so its script runs for real.
+      - name: Install the archive script's packages
+        run: |
+          mkdir -p "$RUNNER_TEMP/archive-deps"
+          cd "$RUNNER_TEMP/archive-deps"
+          bun init -y > /dev/null
+          bun add 'archiver@^7.0.1' '@aws-sdk/client-s3' '@aws-sdk/lib-storage'
+      - name: Run the steps that handle private datasets
+        run: ARCHIVE_DEPS="$RUNNER_TEMP/archive-deps" python scripts/test_public_logs.py
+
+  # Red on purpose until NEMAR_CLI_REF moves to the nemar-cli release that reads
+  # STORAGE_ROOT; the test says how. It warns against an early merge and
+  # cannot stop one: main has no required checks, so the draft state is what holds it.
+  scanner-pin:
+    name: Scanner pin (red until the nemar-cli release)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install PyYAML
+        run: python -m pip install --quiet pyyaml
+      - name: Check the pinned scanner
+        run: python scripts/test_scanner_pin.py

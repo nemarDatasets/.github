@@ -11,7 +11,9 @@
 # Subcommands:
 #
 #   plan <listing.json>
-#     DATASET_ID, VERSION (env, required). <listing.json> is a real
+#     DATASET_ID, VERSION, STORAGE_ROOT (env, required). STORAGE_ROOT is
+#     `<id>/` or `prepublish/<id>/`, from storage_location.py; any other
+#     value is refused. <listing.json> is a real
 #     `aws s3api list-object-versions --output json` document (or an
 #     equivalent fixture): its `Versions`/`DeleteMarkers` arrays, each
 #     entry `{Key, VersionId, IsLatest}`.
@@ -40,7 +42,7 @@
 #     Prints, to STDOUT, a JSON array of `{Key, VersionId}` to delete (may
 #     be empty). Exit codes:
 #       0  a plan was computed (the array may be empty).
-#       1  refused: a key outside `<id>/archives/` was found in the
+#       1  refused: a key outside `<root>archives/` was found in the
 #          listing (scope guard), or the listing did not contain exactly
 #          one current object named `<id>_v<version>.zip` (abort guard --
 #          this also catches the case where the "current" state of that
@@ -103,7 +105,15 @@ cmd_plan() {
   local listing_file="$1"
   : "${DATASET_ID:?DATASET_ID is required}"
   : "${VERSION:?VERSION is required}"
-  local prefix="${DATASET_ID}/archives/"
+  : "${STORAGE_ROOT:?STORAGE_ROOT is required}"
+  case "$STORAGE_ROOT" in
+    "${DATASET_ID}/" | "prepublish/${DATASET_ID}/") ;;
+    *)
+      echo "::error::STORAGE_ROOT is not a storage root of ${DATASET_ID}; refusing to delete anything" >&2
+      return 1
+      ;;
+  esac
+  local prefix="${STORAGE_ROOT}archives/"
   local plan_file="${TMPDIR:-/tmp}/archive-cleanup-plan.$$.json"
 
   local out_of_scope

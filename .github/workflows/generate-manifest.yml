@@ -17,12 +17,25 @@ name: Generate Manifest
 #   - workflow_dispatch                       (manual recovery / re-run)
 #
 # Artifacts uploaded:
-#   s3://nemar/<id>/version/v<X.Y.Z>.json          (manifest.json)
-#   s3://nemar/<id>/version/v<X.Y.Z>-summary.json  (summary.json)
+#   s3://nemar/<root>version/v<X.Y.Z>.json          (manifest.json)
+#   s3://nemar/<root>version/v<X.Y.Z>-summary.json  (summary.json)
+# <root> is `<id>/`, or `prepublish/<id>/` for a dataset that is not published yet;
+# scripts/storage_location.py asks NEMAR which.
 #
 # On success the workflow POSTs the callback contract documented in
 # nemarOrg/nemar-cli :: .context/epic_central_manifest_state.md. On failure
 # it best-effort POSTs to /webhooks/manifest-failed.
+#
+# After a failure (a refusal during a promotion included), do NOT re-run this
+# workflow for a version that is being published: its manifest_jobs row is `failed`
+# by then, and /webhooks/manifest-ready accepts only a `dispatched` one. Run
+# run-version-doi.yml again for the same dataset and tag: it makes a new row and
+# dispatches this workflow, and the DOI mint is idempotent. That route refuses an
+# anonymous deposit. For a version that is already published,
+# POST /admin/manifest/dispatch rebuilds the files without a callback.
+#
+# THE LOG IS PUBLIC and the dataset may not be: print counts and sizes, never a
+# path, an annex key or file content.
 
 on:
   repository_dispatch:
@@ -165,6 +178,15 @@ jobs:
             --out-dir /tmp/out \
             $CANARY_FLAG
 
+      # Where the dataset is stored, asked now and never assumed (nemarOrg/nemar-cli
+      # ADR 0194). The job stops here without an answer, and while the
+      # dataset is being promoted.
+      - name: Ask NEMAR where the dataset is stored
+        id: storage-location
+        env:
+          NEMAR_WEBHOOK_TOKEN: ${{ secrets.NEMAR_WEBHOOK_TOKEN }}
+        run: python3 -I -S scripts/storage_location.py write
+
       - name: Configure AWS credentials
         id: aws-creds
         uses: aws-actions/configure-aws-credentials@v4
@@ -175,10 +197,13 @@ jobs:
 
       - name: Upload artifacts to S3
         id: upload
+        env:
+          STORAGE_ROOT: ${{ steps.storage-location.outputs.root }}
         run: |
           set -euo pipefail
-          MANIFEST_KEY="${DATASET_ID}/version/${TAG}.json"
-          SUMMARY_KEY="${DATASET_ID}/version/${TAG}-summary.json"
+          : "${STORAGE_ROOT:?the storage lookup gave no root}"
+          MANIFEST_KEY="${STORAGE_ROOT}version/${TAG}.json"
+          SUMMARY_KEY="${STORAGE_ROOT}version/${TAG}-summary.json"
 
           aws s3 cp /tmp/out/manifest.json "s3://${S3_BUCKET}/${MANIFEST_KEY}" \
             --content-type application/json \
@@ -281,6 +306,7 @@ jobs:
           OUTCOME_APP_TOKEN: ${{ steps.app-token.outcome }}
           OUTCOME_CLONE: ${{ steps.clone.outcome }}
           OUTCOME_EMIT: ${{ steps.emit.outcome }}
+          OUTCOME_STORAGE_LOCATION: ${{ steps.storage-location.outcome }}
           OUTCOME_AWS_CREDS: ${{ steps.aws-creds.outcome }}
           OUTCOME_UPLOAD: ${{ steps.upload.outcome }}
           OUTCOME_BUILD_BODY: ${{ steps.build-body.outcome }}
@@ -295,6 +321,7 @@ jobs:
             "app-token:$OUTCOME_APP_TOKEN" \
             "clone:$OUTCOME_CLONE" \
             "emit:$OUTCOME_EMIT" \
+            "storage-location:$OUTCOME_STORAGE_LOCATION" \
             "aws-creds:$OUTCOME_AWS_CREDS" \
             "upload:$OUTCOME_UPLOAD" \
             "build-body:$OUTCOME_BUILD_BODY" \
