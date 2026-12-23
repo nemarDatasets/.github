@@ -98,7 +98,7 @@ jobs:
       REQUEST_ID: ${{ github.event.client_payload.request_id || inputs.request_id || '0' }}
       CALLBACK_URL: ${{ github.event.client_payload.callback_url }}
       # Honored for workflow_dispatch only; a dispatch payload cannot pick the code.
-      NEMAR_CLI_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.nemar_cli_ref || '5db55015992ee911cc781e68a4f2955ceebe0aef' }}
+      NEMAR_CLI_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.nemar_cli_ref || 'd9830b435806a0b8ebf07e597bfe6861e88311b8' }}
     steps:
       # The token comes from client_payload, not `secrets.*`, so Actions has no reason to
       # know it is sensitive and will not redact it unless told. This step must be the
