@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Fixture tests for the annex filtering in .github/workflows/run-bids-validation.yml.
+Fixture tests for the annex filtering in .github/workflows/validate-dataset.yml.
 
 No mocks: the real shell text of the "Collect git-annex pointer files" and
 "Check validation result" steps is extracted from the workflow and run with
@@ -24,6 +24,7 @@ Run: uv run --with pyyaml python scripts/test_bids_annex_filter.py
 (needs bash, git, jq; the collect step needs GNU find, as on ubuntu runners)
 Regenerate expected.env after an intended change with: ... --update
 """
+import json
 import os
 import subprocess
 import sys
@@ -33,7 +34,7 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
-WORKFLOW = ROOT / ".github/workflows/run-bids-validation.yml"
+WORKFLOW = ROOT / ".github/workflows/validate-dataset.yml"
 FIXTURES = ROOT / "scripts/fixtures/bids-annex"
 KEYS = ("real_errors", "annex_errors", "annex_located_errors")
 GATE_PATHONLY = '(($pathonly | index($c)) == null)'
@@ -65,11 +66,9 @@ def run_check(case: Path, script: str) -> str:
         annex.mkdir()
         for name in ("annex-files.txt", "annex-unresolved.txt"):
             (annex / name).write_text((case / name).read_text())
-        out = tmp / "github_output"
-        out.touch()
-        env = {**os.environ, "ANNEX_DIR": str(annex), "GITHUB_OUTPUT": str(out)}
+        env = {**os.environ, "ANNEX_DIR": str(annex)}
         subprocess.run(["bash", "-c", script], cwd=work, env=env, check=True, capture_output=True)
-        got = dict(line.split("=", 1) for line in out.read_text().splitlines() if "=" in line)
+        got = json.loads((annex / "report.json").read_text())
         return "".join(f"{k}={got[k]}\n" for k in KEYS)
 
 

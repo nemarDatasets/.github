@@ -1,0 +1,329 @@
+name: Validate a dataset (called)
+
+# The isolated job of run-bids-validation.yml: it opens the dataset, runs the BIDS validator over
+# it and filters the errors. A dataset, forks' pull requests included, is untrusted here.
+#
+# RULES. This job holds no repository secret and no App token, its GITHUB_TOKEN can only read this
+# public repository, and it can neither read nor write the Actions cache. Its one secret opens the
+# sealed checkout of its own run. Never add another secret, a permission or `secrets: inherit`:
+# what needs one belongs in the jobs of run-bids-validation.yml, which never open the dataset.
+#
+# This repository's logs and artifacts are public. For a private dataset (SEALED is "true") a step
+# prints counts and error codes only, and hides what a tool writes to stderr, which can quote paths
+# and values; report.json then holds counts and codes only.
+#
+# The outcome leaves as one small artifact, report.json, which the finalize job reads as untrusted
+# data (scripts/bids_check_body.py).
+
+on:
+  workflow_call:
+    inputs:
+      dataset_id:
+        required: true
+        type: string
+      head_sha:
+        required: true
+        type: string
+      validator_version:
+        required: true
+        type: string
+      sealed_checkout:
+        description: "Artifact with a private dataset's encrypted git objects; empty for a public dataset"
+        required: false
+        type: string
+        default: ""
+    secrets:
+      checkout_key:
+        description: "Opens sealed_checkout; made for this run by the fetch job"
+        required: false
+
+permissions: {}
+
+cache-mode: none
+
+jobs:
+  validate:
+    name: Validate
+    runs-on: ubuntu-latest
+    # Validator time grows with file count: nm000359 (22.5k files) needs ~12 min of one
+    # fast core, i.e. >20 min on a hosted runner. 120 min stays far below GitHub's 360.
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    env:
+      DATASET_ID: ${{ inputs.dataset_id }}
+      HEAD_SHA: ${{ inputs.head_sha }}
+      VALIDATOR_VERSION: ${{ inputs.validator_version }}
+      SEALED: ${{ inputs.sealed_checkout != '' }}
+    steps:
+      - name: Setup Deno
+        uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+        with:
+          deno-version: v2.x
+
+      - name: Checkout target dataset repo at head_sha
+        if: inputs.sealed_checkout == ''
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: nemarDatasets/${{ inputs.dataset_id }}
+          ref: ${{ inputs.head_sha }}
+          # Reads public repositories only.
+          token: ${{ github.token }}
+          persist-credentials: false
+
+      # With the git-annex branch present, bids-validator 3.0.2 resolves an
+      # annexed SYMLINK per key: when the branch holds `<hashdir>/<key>.log.rmet`
+      # it reads the content over that special remote's public URL, so rules see
+      # a real file. Any other symlink, and every pointer FILE, stays empty to
+      # the validator; "Collect git-annex pointer files" works out which, and
+      # the filter in "Check validation result" covers them. Best-effort.
+      - name: Fetch git-annex branch for annexed content
+        if: inputs.sealed_checkout == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # The token goes in through git's env config, not argv.
+          AUTH="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          if GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraheader GIT_CONFIG_VALUE_0="$AUTH" \
+               git fetch --quiet --depth 1 \
+               "https://github.com/nemarDatasets/${DATASET_ID}.git" git-annex:git-annex; then
+            echo "Fetched the git-annex branch"
+          else
+            echo "No git-annex branch fetched; annexed content stays unreadable"
+          fi
+
+      - name: Download the sealed git objects
+        if: inputs.sealed_checkout != ''
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ inputs.sealed_checkout }}
+          path: ${{ runner.temp }}/sealed
+
+      # Holds the git-annex branch too, when the dataset has one.
+      - name: Open the sealed git objects
+        if: inputs.sealed_checkout != ''
+        env:
+          CHECKOUT_KEY: ${{ secrets.checkout_key }}
+          # As actions/checkout does: the runner has Git LFS, which would otherwise download from
+          # an address that the dataset's own .lfsconfig can choose.
+          GIT_LFS_SKIP_SMUDGE: "1"
+        run: |
+          set -euo pipefail
+          mkdir .git
+          openssl enc -d -aes-256-ctr -pbkdf2 -pass env:CHECKOUT_KEY -in "$RUNNER_TEMP/sealed/checkout.sealed" \
+            | tar -x -C .git
+          rm -rf "$RUNNER_TEMP/sealed"
+          git config core.bare false
+          if ! git checkout --quiet --detach "$HEAD_SHA" 2> /dev/null; then
+            echo "::error::The dataset's files could not be checked out"
+            exit 1
+          fi
+
+      - name: Run BIDS validator
+        run: |
+          set -euo pipefail
+          [ "$SEALED" != "true" ] || exec 2> "$RUNNER_TEMP/validator.err"
+          mkdir -p .nemar
+          grep -qxF '.nemar/' .bidsignore 2>/dev/null || echo '.nemar/' >> .bidsignore
+          echo "Running BIDS validator @${VALIDATOR_VERSION}"
+          # The arguments after `--json --ignoreWarnings` are nemar-cli's validator-version.json
+          # `args`, the one declaration its CLI reads (nemarOrg/nemar-cli#3100). nemar-cli's drift
+          # test (nightly) catches a difference between this line and that declaration.
+          # The validator can reach S3 (annexed content) and GitHub's raw host (HED schemas), and it
+          # can read the dataset folder. A link in the folder is followed, so it can also read what a
+          # link points to on this runner. Deno takes no configuration or packages from the folder.
+          deno run --no-config --no-lock --node-modules-dir=none \
+            --no-prompt --ignore-env --allow-read=. \
+            --allow-net=s3.amazonaws.com,raw.githubusercontent.com \
+            "jsr:@bids/validator@${VALIDATOR_VERSION}" . --json --ignoreWarnings --max-rows -1 > .nemar/validation.json || CODE=$?
+          if [ "$SEALED" = "true" ]; then
+            echo "Private dataset: the report ($(wc -c < .nemar/validation.json | tr -d ' ') bytes) is not printed"
+            echo "The validator exited with code ${CODE:-0} and wrote $(wc -l < "$RUNNER_TEMP/validator.err" | tr -d ' ') line(s) of messages"
+            exit 0
+          fi
+          # The report quotes the dataset, so nothing in it may act as a workflow command.
+          STOP=$(openssl rand -hex 16)
+          echo "::stop-commands::$STOP"
+          cat .nemar/validation.json || true
+          printf '\n::%s::\n' "$STOP"
+
+      - name: Collect git-annex pointer files
+        run: |
+          set -euo pipefail
+          # ANNEX_DIR is overridable only so scripts/test_bids_annex_filter.py can
+          # drive this step and the next against fixtures.
+          ANNEX_DIR="${ANNEX_DIR:-/tmp}"
+          FIND=$(command -v gfind || echo find)
+          # All annex pointers: symlinks (path<TAB>target), plus small files
+          # holding an annex path.
+          "$FIND" . -type l -not -path './.git/*' -printf '/%P\t%l\n' > "$ANNEX_DIR/annex-links.tsv" 2>/dev/null || true
+          "$FIND" . -type f -not -path './.git/*' -size -1024c -exec grep -l '^/annex/objects/' {} + 2>/dev/null | sed 's|^\./|/|' > "$ANNEX_DIR/annex-pointer-files.txt" || true
+          { cut -f1 "$ANNEX_DIR/annex-links.tsv"; cat "$ANNEX_DIR/annex-pointer-files.txt"; } | sort -u > "$ANNEX_DIR/annex-files.txt"
+          # Pointers whose content the validator could NOT read: every pointer
+          # FILE (3.0.2 only resolves symlinks), and every symlink whose key has no
+          # `<hashdir>/<key>.log.rmet` on the fetched git-annex branch (the
+          # validator then falls back to an empty file without any error).
+          : > "$ANNEX_DIR/annex-rmet-keys.txt"
+          if git rev-parse --verify -q refs/heads/git-annex > /dev/null; then
+            git ls-tree -r --name-only git-annex | awk -F/ '/\.log\.rmet$/ { sub(/\.log\.rmet$/, "", $NF); print $NF }' | sort -u > "$ANNEX_DIR/annex-rmet-keys.txt"
+          fi
+          {
+            cat "$ANNEX_DIR/annex-pointer-files.txt"
+            awk -F'\t' 'FILENAME == ARGV[1] { have[$0] = 1; next } { n = split($2, a, "/"); if (!(a[n] in have)) print $1 }' \
+              "$ANNEX_DIR/annex-rmet-keys.txt" "$ANNEX_DIR/annex-links.tsv"
+          } | sort -u > "$ANNEX_DIR/annex-unresolved.txt"
+          ANNEX_COUNT=$(wc -l < "$ANNEX_DIR/annex-files.txt" | tr -d ' ')
+          UNRESOLVED_COUNT=$(wc -l < "$ANNEX_DIR/annex-unresolved.txt" | tr -d ' ')
+          if [ "$ANNEX_COUNT" -gt 0 ]; then
+            echo "Found $ANNEX_COUNT git-annex pointer file(s), $UNRESOLVED_COUNT without readable content (filtered by rule below)"
+          fi
+
+      - name: Check validation result
+        run: |
+          # shellcheck disable=SC2016
+          set -euo pipefail
+          ANNEX_DIR="${ANNEX_DIR:-/tmp}"
+          SEALED="${SEALED:-false}"
+          if [ "$SEALED" = "true" ]; then
+            exec 2> /dev/null
+            trap 'echo "::error::The result could not be read"' ERR
+          fi
+          # report.json is all that leaves this job for the check run: the counts, and at most 50
+          # errors and 25 codes with every field cut short, so that its size is bounded. For a private
+          # dataset it holds no error, and a code only when it looks like one of the validator's.
+          # scripts/bids_check_body.py turns it into the check's conclusion and text.
+          if [ ! -f .nemar/validation.json ] || ! jq -e '(.issues.issues | type) == "array"' .nemar/validation.json > /dev/null 2>&1; then
+            echo '{"outcome": "incomplete"}' > "$ANNEX_DIR/report.json"
+            echo "::error::The BIDS validator did not produce a report"
+            exit 0
+          fi
+
+          for f in annex-files annex-unresolved; do
+            if [ -s "$ANNEX_DIR/$f.txt" ]; then
+              jq -R -s 'split("\n") | map(select(length > 0))' "$ANNEX_DIR/$f.txt" > "$ANNEX_DIR/$f.json"
+            else
+              echo '[]' > "$ANNEX_DIR/$f.json"
+            fi
+          done
+
+          # WHAT IS FILTERED, AND WHY.
+          # The checkout has no annexed content. Where the validator cannot read an
+          # annexed file (see annex-unresolved.txt, built by the collect step) it
+          # sees an EMPTY file (bids-validator 3.0.2 NullFileOpener), so rules that
+          # look inside it fire on nothing, and rules that INHERIT from an empty
+          # .json sidecar report its keys missing on the data files too.
+          # Every error is classified, in this order:
+          #   skipped     (d) a SIDECAR_KEY_* error, at ANY location, when an
+          #                   unreadable annexed .json could be the sidecar (same or
+          #                   ancestor directory, same suffix): the keys it would
+          #                   supply are unknown. Evaluated first because the data
+          #                   file itself may be git-tracked or readable.
+          #   real        not located on an annex file (and not rule d): kept.
+          #   skipped     (a) FILE_READ on an annex file: the content could not be
+          #                   read. The location is then also treated as unreadable
+          #                   below (the validator carries on with empty content).
+          #   annex_real  located on an annex file whose content WAS readable: kept.
+          #   skipped     (b) unreadable, and the code is in ANNEX_CONTENT_READ_CODES;
+          #               (c) unreadable .json/.tsv/.tsv.gz/.bval/.bvec (they are rule
+          #                   INPUTS, so empty means every column or key looks
+          #                   missing) and the code is not in ANNEX_PATH_ONLY_CODES.
+          #   annex_real  everything else on an annex file: kept, and counted
+          #               separately ("located on annex files").
+          #
+          # ANNEX_CONTENT_READ_CODES: codes bids-validator raises only from reading
+          # a file's bytes or header (jsr:@bids/validator@3.0.2, src/):
+          #   NIFTI_HEADER_UNREADABLE   files/nifti.ts loadHeader (readBytes 1024)
+          #   AMBIGUOUS_AFFINE          schema/context.ts loadNiftiHeader (parsed header)
+          #   INVALID_GZIP              files/tsv.ts loadHeaderlessTSV (gunzip of .tsv.gz)
+          #   INVALID_FILE_ENCODING     files/streams.ts (UTF-8 decode of content)
+          #   INVALID_JSON_ENCODING     files/json.ts loadJSON (UTF-8 decode)
+          #   JSON_INVALID              files/json.ts loadJSON (JSON.parse of content)
+          #   JSON_NOT_AN_OBJECT        files/json.ts loadJSON (parsed content)
+          #   TSV_EMPTY_LINE            files/tsv.ts loadColumns (row scan of content)
+          #   TSV_EQUAL_ROWS            files/tsv.ts loadColumns (row scan of content)
+          #   TSV_COLUMN_HEADER_DUPLICATE  files/tsv.ts (header row of content)
+          # (FILE_READ, files/access.ts, is rule (a).) EMPTY_FILE is path-only: the
+          # validator takes an annexed file's size from the annex key, not bytes.
+          # Do not add a code here unless it needs the file's content.
+          ANNEX_CONTENT_READ_CODES='["NIFTI_HEADER_UNREADABLE","AMBIGUOUS_AFFINE","INVALID_GZIP","INVALID_FILE_ENCODING","INVALID_JSON_ENCODING","JSON_INVALID","JSON_NOT_AN_OBJECT","TSV_EMPTY_LINE","TSV_EQUAL_ROWS","TSV_COLUMN_HEADER_DUPLICATE"]'
+          # ANNEX_PATH_ONLY_CODES: judged from the file path alone, so a missing
+          # content cannot cause them; they stay real even on unreadable files.
+          ANNEX_PATH_ONLY_CODES='["NOT_INCLUDED","INVALID_LOCATION","FILENAME_MISMATCH","ENTITY_NOT_IN_RULE","ENTITY_WITH_NO_LABEL","MISSING_REQUIRED_ENTITY","DATATYPE_MISMATCH","EXTENSION_MISMATCH","ALL_FILENAME_RULES_HAVE_ISSUES","INVALID_ENTITY_LABEL","CASE_COLLISION","SIDECAR_WITHOUT_DATAFILE","SYMLINK_BROKEN","SYMLINK_CYCLE","SYMLINK_OUT_OF_TREE","SYMLINK_IN_SUBMODULE","EMPTY_FILE"]'
+
+          # shellcheck disable=SC2016
+          jq --slurpfile annexed "$ANNEX_DIR/annex-files.json" \
+             --slurpfile unresolved "$ANNEX_DIR/annex-unresolved.json" \
+             --argjson codes "$ANNEX_CONTENT_READ_CODES" \
+             --argjson pathonly "$ANNEX_PATH_ONLY_CODES" '
+            def idx: map({key: ., value: true}) | from_entries;
+            def dirname: sub("/[^/]*$"; "");
+            def suffix: split("/") | last | split(".")[0] | split("_") | last;
+            def input_file: test("\\.(json|tsv|tsv\\.gz|bval|bvec)$");
+            ($annexed[0] | idx) as $A
+            # FILE_READ on an annex file: the validator went on with empty content.
+            | ([.issues.issues[] | select(.severity == "error" and .code == "FILE_READ") | .location // empty | select($A[.] // false)]) as $failed
+            | (($unresolved[0] + $failed) | unique) as $unreadable
+            | ($unreadable | idx) as $U
+            | ($unreadable | map(select(input_file))) as $AT
+            | ($AT | idx) as $ATI
+            | ($AT | map(select(endswith(".json")))) as $ATJ
+            | def has_sidecar($l):
+                ($l | suffix) as $s | (($l | dirname) + "/") as $d
+                | any($ATJ[]; . as $j | endswith("_" + $s + ".json") and ($d | startswith(($j | dirname) + "/")));
+              def classify:
+                (.location // "") as $l | .code as $c
+                | if ($c | startswith("SIDECAR_KEY_")) and has_sidecar($l) then "skipped"
+                  elif ($A[$l] // false) | not then "real"
+                  elif $c == "FILE_READ" then "skipped"
+                  elif ($U[$l] // false) | not then "annex_real"
+                  elif ($codes | index($c)) != null then "skipped"
+                  elif ($ATI[$l] // false) and (($pathonly | index($c)) == null) then "skipped"
+                  else "annex_real" end;
+              [.issues.issues[] | select(.severity == "error") | . + {annexClass: classify}]
+          ' .nemar/validation.json > "$ANNEX_DIR/errors-classified.json"
+
+          REAL_ERRORS=$(jq '[.[] | select(.annexClass != "skipped")] | length' "$ANNEX_DIR/errors-classified.json")
+          ANNEX_ERRORS=$(jq '[.[] | select(.annexClass == "skipped")] | length' "$ANNEX_DIR/errors-classified.json")
+          ANNEX_LOCATED=$(jq '[.[] | select(.annexClass == "annex_real")] | length' "$ANNEX_DIR/errors-classified.json")
+          WARNINGS=$(jq '[.issues.issues[] | select(.severity == "warning")] | length' .nemar/validation.json)
+          STATS="skipped $ANNEX_ERRORS annex-pointer error(s) that need file content; $ANNEX_LOCATED of the reported error(s) are located on annex files"
+
+          jq --argjson annex "$ANNEX_ERRORS" --argjson located "$ANNEX_LOCATED" --argjson warnings "$WARNINGS" \
+            --argjson sealed "$SEALED" '
+            def cut($n): (. // "") | tostring | .[0:$n];
+            def known: if ($sealed | not) or test("^[A-Z][A-Z0-9_]{1,63}$") then . else "OTHER" end;
+            [.[] | select(.annexClass != "skipped")] as $errs
+            | ([$errs[].code | cut(100) | known] | group_by(.) | map({code: .[0], count: length}) | sort_by(-.count)) as $bycode
+            | {outcome: (if ($errs | length) > 0 then "failure" else "success" end),
+               real_errors: ($errs | length), annex_errors: $annex, annex_located_errors: $located,
+               warnings: $warnings, code_count: ($bycode | length), codes: $bycode[:25],
+               errors: (if $sealed then [] else $errs[:50] end
+                        | map({location: (.location | cut(500)), code: (.code | cut(100)),
+                               sub_code: (.subCode | cut(100)), message: (.issueMessage | cut(140))}))}
+          ' "$ANNEX_DIR/errors-classified.json" > "$ANNEX_DIR/report.json"
+
+          if [ "$REAL_ERRORS" -gt 0 ]; then
+            echo "::error::BIDS validation found $REAL_ERRORS error(s) ($STATS)"
+            if [ "$SEALED" = "true" ]; then
+              echo "Private dataset: the errors are not printed. By code:"
+              jq -r '.codes[] | "\(.code) x \(.count)"' "$ANNEX_DIR/report.json"
+              exit 0
+            fi
+            # Also echo the raw error objects to the central run log; they quote the dataset.
+            STOP=$(openssl rand -hex 16)
+            echo "::stop-commands::$STOP"
+            jq '[.[] | select(.annexClass != "skipped")][]' "$ANNEX_DIR/errors-classified.json"
+            echo "::$STOP::"
+            exit 0
+          fi
+          echo "BIDS validation passed ($WARNINGS warning(s); $STATS)"
+
+      # As public as this job's log, and with nothing that the log does not print.
+      - name: Upload the validation report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bids-report-${{ github.run_attempt }}
+          path: /tmp/report.json
+          if-no-files-found: error
+          retention-days: 1

@@ -150,13 +150,13 @@ class DatasetCommitWorkflowsTest(unittest.TestCase):
             self.assertEqual(output.read_text(), "exists=true\n")
 
     def test_checks_and_tag_refresh_do_not_write_branch_commits(self):
-        for filename, job in (
-            ("run-bids-validation.yml", "validate"),
-            ("run-version-check.yml", "version-check"),
+        for filename, jobs in (
+            ("run-bids-validation.yml", ("open", "fetch", "finalize")),
+            ("run-version-check.yml", ("version-check",)),
         ):
             with self.subTest(workflow=filename):
                 commands = "\n".join(
-                    step.get("run", "") for step in steps(filename, job)
+                    step.get("run", "") for job in jobs for step in steps(filename, job)
                 )
                 writes = re.findall(
                     r"gh api -X (?:POST|PUT|PATCH|DELETE) ([^\n]+)", commands

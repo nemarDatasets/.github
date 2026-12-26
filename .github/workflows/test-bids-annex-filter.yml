@@ -1,10 +1,10 @@
 name: Test BIDS annex filter
 
-# Runs actionlint on both workflows and uses scripts/test_bids_annex_filter.py
+# Runs actionlint on the three workflows and uses scripts/test_bids_annex_filter.py
 # to exercise the real "Collect git-annex pointer files" and "Check validation
 # result" steps with actual validator output and a temporary git repo.
 # It also runs scripts/test_bids_check_conclusion.py, which checks the final
-# PATCH payloads.
+# PATCH payloads and that the job that opens the dataset holds no secret.
 
 on:
   push:
@@ -12,11 +12,13 @@ on:
     paths:
       - "scripts/**"
       - ".github/workflows/run-bids-validation.yml"
+      - ".github/workflows/validate-dataset.yml"
       - ".github/workflows/test-bids-annex-filter.yml"
   pull_request:
     paths:
       - "scripts/**"
       - ".github/workflows/run-bids-validation.yml"
+      - ".github/workflows/validate-dataset.yml"
       - ".github/workflows/test-bids-annex-filter.yml"
   workflow_dispatch:
 
@@ -35,9 +37,11 @@ jobs:
       - name: Test BIDS check conclusions
         run: uv run --with pyyaml python scripts/test_bids_check_conclusion.py
       - name: actionlint
-        # SC2129 is a style note already present in run-bids-validation.yml.
+        # SC2129 is a style note already present in validate-dataset.yml.
+        # actionlint 1.7.7 does not know the key cache-mode (2026-09).
         run: |
           bash <(curl -sSfL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.7/scripts/download-actionlint.bash) 1.7.7
-          ./actionlint -ignore 'SC2129:style' \
+          ./actionlint -ignore 'SC2129:style' -ignore 'unexpected key "cache-mode"' \
             .github/workflows/run-bids-validation.yml \
+            .github/workflows/validate-dataset.yml \
             .github/workflows/test-bids-annex-filter.yml
