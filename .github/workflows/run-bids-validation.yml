@@ -221,6 +221,10 @@ jobs:
           AUTH="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
           export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraheader GIT_CONFIG_VALUE_0="$AUTH"
           git init --quiet --bare "$REPO"
+          # A fetch starts git's maintenance in the background, and its repack changes the files
+          # under the tar below ("file changed as we read it"). This repository is thrown away.
+          git -C "$REPO" config maintenance.auto false
+          git -C "$REPO" config gc.auto 0
           for TRY in 1 2 3; do
             git -C "$REPO" fetch --quiet --depth 1 "$URL" "+$HEAD_SHA:refs/nemar/head" && break
             if [ "$TRY" = "3" ]; then
