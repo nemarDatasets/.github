@@ -57,16 +57,13 @@
 # cross-checked against GitHub's own record of the pull request (it must still be open, still
 # target main, and still be at head_sha) before the model is called.
 #
-# ORG VARIABLES (nemarDatasets, visible to this repository), the identifiers the federation rule
-# was created with. They name the rule; the rule's own conditions are what authorize this job:
-#   ANTHROPIC_FEDERATION_RULE_ID  ANTHROPIC_ORGANIZATION_ID
-#   ANTHROPIC_SERVICE_ACCOUNT_ID  ANTHROPIC_WORKSPACE_ID
-# The rule should accept only this repository's default branch and this workflow file
-# (subject repo:nemarDatasets/.github:ref:refs/heads/main, job_workflow_ref
+# ORG VARIABLES (nemarDatasets, visible to this repository). HOTFIX 2026-12-30, by the owner's decision:
+# this review signs in with the publication review's identity, because the spend limit of its own
+# Anthropic organization is used up (nemar-cli #3402). This suspends the separation of ADR 0102:
+#   ANTHROPIC_PUBLICATION_REVIEW_FEDERATION_RULE_ID  ANTHROPIC_PUBLICATION_REVIEW_ORGANIZATION_ID
+#   ANTHROPIC_PUBLICATION_REVIEW_SERVICE_ACCOUNT_ID  ANTHROPIC_PUBLICATION_REVIEW_WORKSPACE_ID
+# That rule has to accept this workflow file too (job_workflow_ref
 # nemarDatasets/.github/.github/workflows/run-pr-review.yml@refs/heads/main).
-# The federation check also reads the publication review's two variables
-# (ANTHROPIC_PUBLICATION_REVIEW_FEDERATION_RULE_ID, ANTHROPIC_PUBLICATION_REVIEW_SERVICE_ACCOUNT_ID),
-# only to refuse a rule or an account that is the same as this review's; no step signs in with them.
 #
 # THIS LOG IS PUBLIC. Nothing here prints a dataset's content, a pull request's text, or the
 # model's output; the script prints a review id, fixed words, class names and HTTP statuses.
@@ -206,22 +203,13 @@ jobs:
         if: steps.claim.outputs.claimed == 'true'
         env:
           PR_REVIEW_CALLBACK_TOKEN: ${{ github.event.client_payload.callback_token }}
-          RULE: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
-          ORG: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
-          ACCOUNT: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
-          WORKSPACE: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
-          # The publication review's identity, read only to refuse it: each review signs in with a rule and a
-          # service account of its own (ADR 0102), so a copied value is a configuration error.
-          OTHER_RULE: ${{ vars.ANTHROPIC_PUBLICATION_REVIEW_FEDERATION_RULE_ID }}
-          OTHER_ACCOUNT: ${{ vars.ANTHROPIC_PUBLICATION_REVIEW_SERVICE_ACCOUNT_ID }}
+          RULE: ${{ vars.ANTHROPIC_PUBLICATION_REVIEW_FEDERATION_RULE_ID }}
+          ORG: ${{ vars.ANTHROPIC_PUBLICATION_REVIEW_ORGANIZATION_ID }}
+          ACCOUNT: ${{ vars.ANTHROPIC_PUBLICATION_REVIEW_SERVICE_ACCOUNT_ID }}
+          WORKSPACE: ${{ vars.ANTHROPIC_PUBLICATION_REVIEW_WORKSPACE_ID }}
         run: |
           if [[ -z "$RULE" || -z "$ORG" || -z "$ACCOUNT" || -z "$WORKSPACE" ]]; then
             echo "::error::the ANTHROPIC_* organization variables are not all set"
-            "$RUNNER_TEMP/report-error.sh" auth_failed
-            exit 1
-          fi
-          if [[ "$RULE" == "$OTHER_RULE" || "$ACCOUNT" == "$OTHER_ACCOUNT" ]]; then
-            echo "::error::this review's federation rule or service account is also the publication review's; each review has its own"
             "$RUNNER_TEMP/report-error.sh" auth_failed
             exit 1
           fi
@@ -319,10 +307,10 @@ jobs:
           PR_REVIEW_CALLBACK_TOKEN: ${{ github.event.client_payload.callback_token }}
           BASE_SHA: ${{ steps.fetch.outputs.base }}
           FETCHED_SHA: ${{ steps.fetch.outputs.fetched }}
-          ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
-          ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
-          ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
-          ANTHROPIC_WORKSPACE_ID: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
+          ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_PUBLICATION_REVIEW_FEDERATION_RULE_ID }}
+          ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_PUBLICATION_REVIEW_ORGANIZATION_ID }}
+          ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ vars.ANTHROPIC_PUBLICATION_REVIEW_SERVICE_ACCOUNT_ID }}
+          ANTHROPIC_WORKSPACE_ID: ${{ vars.ANTHROPIC_PUBLICATION_REVIEW_WORKSPACE_ID }}
           ANTHROPIC_IDENTITY_TOKEN_FILE: ${{ runner.temp }}/anthropic-oidc.jwt
         run: |
           bun run scripts/ci/pr-review.ts review \
